@@ -1,0 +1,2378 @@
+/*
+ * ptreader Windows — библиотека, чтение и настройки (Win32 + GDI).
+ *
+ * Экраны:
+ *   0 — главный: последняя открытая книга крупно, ниже — последние добавленные
+ *   1 — чтение: текст вёрстан по ширине окна, страницы считаются по высоте
+ *   2 — настройки: шрифт, поля, папка книг, синхронизация
+ *
+ * Build: see scripts/build-windows.ps1
+ */
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <commctrl.h>
+#include <shlobj.h>
+#include <oleauto.h>
+#include <olectl.h>
+#include <windowsx.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "pt_author.h"
+#include "pt_cover.h"
+#include "pt_fb2_text.h"
+#include "pt_layout.h"
+#include "pt_library.h"
+#include "pt_progress.h"
+#include "pt_settings.h"
+#include "pt_sync_client.h"
+
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
+#pragma comment(lib, "uuid.lib")
+#pragma comment(lib, "winhttp.lib")
+
+#define PT_FS_MIN 10
+#define PT_FS_MAX 72
+#define PT_FS_STEP 2
+
+#define PT_VIEW_HOME 0
+#define PT_VIEW_READ 1
+#define PT_VIEW_SETTINGS 2
+#define PT_VIEW_LIBRARY 3
+
+#define PT_MAX_LINES 40000
+#define PT_MAX_PAGES 4000
+/* Обложки при прокрутке библиотеки: раньше кэш на 8 слотов + без учёта промахов
+ * → каждый WM_PAINT заново открывал FB2 и декодировал base64. */
+#define PT_COVER_CACHE 256
+
+/* OLE measures pictures in 0.01 mm units. */
+#define HIMETRIC_INCH 2540
+
+/* --- theme ------------------------------------------------------------- */
+#define C_BG RGB(30, 32, 36)
+#define C_PANEL RGB(40, 43, 48)
+#define C_PANEL_HI RGB(52, 56, 62)
+#define C_TEXT RGB(228, 230, 234)
+#define C_TEXT_DIM RGB(150, 155, 163)
+#define C_ACCENT RGB(0, 206, 209)
+#define C_ACCENT_DIM RGB(0, 140, 145)
+#define C_LINE RGB(60, 64, 70)
+
+/* --- state ------------------------------------------------------------- */
+typedef struct {
+    PtLibrary lib;
+    PtSettings settings;
+    int indices[PT_LIB_BOOKS_MAX];
+    int index_count;
+
+    int view;
+
+    /* reading */
+    char *text;
+    size_t text_len;
+    size_t *line_offsets;
+    int line_count;
+    size_t *page_offsets;
+    int page_count;
+    int page;
+    int cur_book; /* index into lib.books */
+    int layout_width;
+    int layout_height;
+    int layout_font;
+    int line_h;
+    int lines_per_page;
+
+    /* home */
+    int last_book; /* -1 when none */
+    int recent[12];
+    int recent_count;
+    int scroll_home;
+    double last_progress; /* кэш % для карточки; не тянуть sync в WM_PAINT */
+    char last_progress_doc[PT_PROGRESS_ID_MAX];
+
+    HFONT font_ui;
+    HFONT font_small;
+    HFONT font_title;
+    HFONT font_read;
+    HBRUSH brush_bg;
+    HWND hwnd;
+    char conf_path[MAX_PATH];
+    char base_dir[MAX_PATH];
+    char ui_report[MAX_PATH];
+    char toast[256];
+    DWORD toast_until;
+} AppState;
+
+static AppState g;
+
+/* --- cover cache ------------------------------------------------------- */
+typedef struct {
+    char doc_id[PT_PROGRESS_ID_MAX];
+    HBITMAP bmp; /* NULL + tried=1 → в файле нет обложки, не читать снова */
+    int w, h;
+    int box_w, box_h; /* размер бокса, под который декодировали */
+    int tried;
+} CoverEntry;
+
+static CoverEntry g_covers[PT_COVER_CACHE];
+static int g_cover_next;
+
+static void cover_cache_clear(void) {
+    int i;
+    for (i = 0; i < PT_COVER_CACHE; ++i) {
+        if (g_covers[i].bmp) {
+            DeleteObject(g_covers[i].bmp);
+        }
+        memset(&g_covers[i], 0, sizeof(g_covers[i]));
+    }
+    g_cover_next = 0;
+}
+
+/* Decode JPEG/PNG bytes into a DIB via IPicture (OLE), scaled to fit max_w/max_h. */
+static HBITMAP bitmap_from_bytes(const unsigned char *data, size_t len, int max_w, int max_h,
+                                 int *out_w, int *out_h) {
+    HGLOBAL mem;
+    IStream *stream = NULL;
+    IPicture *pic = NULL;
+    HBITMAP result = NULL;
+    HRESULT hr;
+
+    if (!data || len == 0) {
+        return NULL;
+    }
+    mem = GlobalAlloc(GMEM_MOVEABLE, len);
+    if (!mem) {
+        return NULL;
+    }
+    memcpy(GlobalLock(mem), data, len);
+    GlobalUnlock(mem);
+    if (CreateStreamOnHGlobal(mem, TRUE, &stream) != S_OK) {
+        GlobalFree(mem);
+        return NULL;
+    }
+    hr = OleLoadPicture(stream, (LONG)len, FALSE, &IID_IPicture, (void **)&pic);
+    if (hr != S_OK || !pic) {
+        stream->lpVtbl->Release(stream);
+        return NULL;
+    }
+    {
+        OLE_XSIZE_HIMETRIC w_hm, h_hm;
+        int src_w, src_h;
+        double scale;
+        int dst_w, dst_h;
+        HDC screen = GetDC(NULL);
+        HDC memdc = CreateCompatibleDC(screen);
+
+        pic->lpVtbl->get_Width(pic, &w_hm);
+        pic->lpVtbl->get_Height(pic, &h_hm);
+        src_w = MulDiv((int)w_hm, 96, HIMETRIC_INCH);
+        src_h = MulDiv((int)h_hm, 96, HIMETRIC_INCH);
+        if (src_w <= 0 || src_h <= 0) {
+            src_w = max_w;
+            src_h = max_h;
+        }
+        scale = (double)max_w / (double)src_w;
+        if ((double)max_h / (double)src_h < scale) {
+            scale = (double)max_h / (double)src_h;
+        }
+        dst_w = (int)(src_w * scale + 0.5);
+        dst_h = (int)(src_h * scale + 0.5);
+        if (dst_w < 1) {
+            dst_w = 1;
+        }
+        if (dst_h < 1) {
+            dst_h = 1;
+        }
+
+        {
+            BITMAPINFO bi;
+            void *bits = NULL;
+            memset(&bi, 0, sizeof(bi));
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = dst_w;
+            bi.bmiHeader.biHeight = -dst_h; /* top-down */
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            result = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+            if (result && bits) {
+                HGDIOBJ old = SelectObject(memdc, result);
+                RECT rc;
+                SetRect(&rc, 0, 0, dst_w, dst_h);
+                pic->lpVtbl->Render(pic, memdc, 0, 0, dst_w, dst_h, 0, (LONG)h_hm, (LONG)w_hm,
+                                    -(LONG)h_hm, &rc);
+                SelectObject(memdc, old);
+                /* IPicture renders with alpha 0; force opaque so it shows on GDI */
+                {
+                    unsigned char *px = (unsigned char *)bits;
+                    int i;
+                    for (i = 0; i < dst_w * dst_h; ++i) {
+                        px[i * 4 + 3] = 255;
+                    }
+                }
+                if (out_w) {
+                    *out_w = dst_w;
+                }
+                if (out_h) {
+                    *out_h = dst_h;
+                }
+            }
+        }
+        DeleteDC(memdc);
+        ReleaseDC(NULL, screen);
+    }
+    pic->lpVtbl->Release(pic);
+    stream->lpVtbl->Release(stream);
+    return result;
+}
+
+/* Cover for a book, scaled to box. Returns NULL when the FB2 has no image.
+ * Негативный кэш обязателен: иначе книги без обложки снова парсятся на каждый кадр. */
+static HBITMAP cover_for(const PtLibBook *b, int max_w, int max_h, int *w, int *h) {
+    int i;
+    unsigned char *data = NULL;
+    size_t dlen = 0;
+    HBITMAP bmp = NULL;
+    CoverEntry *slot;
+
+    for (i = 0; i < PT_COVER_CACHE; ++i) {
+        if (g_covers[i].tried && strcmp(g_covers[i].doc_id, b->doc_id) == 0 &&
+            g_covers[i].box_w == max_w && g_covers[i].box_h == max_h) {
+            if (w) {
+                *w = g_covers[i].w;
+            }
+            if (h) {
+                *h = g_covers[i].h;
+            }
+            return g_covers[i].bmp;
+        }
+    }
+    if (pt_fb2_cover_file(b->path, &data, &dlen) == 0) {
+        bmp = bitmap_from_bytes(data, dlen, max_w, max_h, w, h);
+        free(data);
+    }
+    slot = &g_covers[g_cover_next];
+    if (slot->bmp) {
+        DeleteObject(slot->bmp);
+    }
+    memset(slot, 0, sizeof(*slot));
+    strncpy(slot->doc_id, b->doc_id, sizeof(slot->doc_id) - 1);
+    slot->bmp = bmp;
+    slot->tried = 1;
+    slot->box_w = max_w;
+    slot->box_h = max_h;
+    if (bmp) {
+        if (w) {
+            slot->w = *w;
+        }
+        if (h) {
+            slot->h = *h;
+        }
+    }
+    g_cover_next = (g_cover_next + 1) % PT_COVER_CACHE;
+    return bmp;
+}
+
+/* --- helpers ----------------------------------------------------------- */
+static void utf8_to_wide(const char *u8, wchar_t *w, int wcap) {
+    if (!u8 || !w || wcap <= 0) {
+        w[0] = 0;
+        return;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, u8, -1, w, wcap);
+}
+
+static void wide_to_utf8(const wchar_t *w, char *u8, int cap) {
+    if (!w || !u8 || cap <= 0) {
+        u8[0] = 0;
+        return;
+    }
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, u8, cap, NULL, NULL);
+}
+
+static void save_settings(void) {
+    if (g.conf_path[0]) {
+        (void)pt_settings_save(&g.settings, g.conf_path);
+    }
+}
+
+static void toast(const char *msg) {
+    snprintf(g.toast, sizeof(g.toast), "%s", msg ? msg : "");
+    g.toast_until = GetTickCount() + 4000;
+}
+
+static int measure_ctx_ok;
+
+/* Text measurement through the current reader font, used by the layout engine. */
+static int measure_text(void *ctx, const char *text, size_t len) {
+    HDC dc = (HDC)ctx;
+    wchar_t wbuf[2048];
+    int wn;
+    SIZE sz;
+    if (!dc || len == 0) {
+        return 0;
+    }
+    if (len > 2000) {
+        len = 2000;
+    }
+    wn = MultiByteToWideChar(CP_UTF8, 0, text, (int)len, wbuf, 2047);
+    if (wn <= 0) {
+        return -1;
+    }
+    wbuf[wn] = 0;
+    if (!GetTextExtentPoint32W(dc, wbuf, wn, &sz) || sz.cx <= 0) {
+        return -1;
+    }
+    measure_ctx_ok = 1;
+    return sz.cx;
+}
+
+static void make_fonts(void) {
+    if (g.font_ui) {
+        DeleteObject(g.font_ui);
+    }
+    if (g.font_small) {
+        DeleteObject(g.font_small);
+    }
+    if (g.font_title) {
+        DeleteObject(g.font_title);
+    }
+    if (g.font_read) {
+        DeleteObject(g.font_read);
+    }
+    g.font_ui = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    g.font_small = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                               OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                               DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    g.font_title = CreateFontW(-26, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                               OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                               DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    g.font_read = CreateFontW(-g.settings.font_size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+}
+
+static void draw_text(HDC dc, const wchar_t *s, RECT *rc, HFONT font, COLORREF color, UINT fmt) {
+    HGDIOBJ old = SelectObject(dc, font);
+    SetTextColor(dc, color);
+    SetBkMode(dc, TRANSPARENT);
+    /* Без DT_NOPREFIX DrawText глотает '&' как акселератор: "&quot;" → "quot;". */
+    DrawTextW(dc, s, -1, rc, fmt | DT_NOPREFIX);
+    SelectObject(dc, old);
+}
+
+static void fill_rect(HDC dc, RECT *rc, COLORREF color) {
+    HBRUSH b = CreateSolidBrush(color);
+    FillRect(dc, rc, b);
+    DeleteObject(b);
+}
+
+static void round_rect(HDC dc, RECT *rc, int radius, COLORREF fill, COLORREF border) {
+    HBRUSH b = CreateSolidBrush(fill);
+    HPEN p = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ ob = SelectObject(dc, b);
+    HGDIOBJ op = SelectObject(dc, p);
+    RoundRect(dc, rc->left, rc->top, rc->right, rc->bottom, radius, radius);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(b);
+    DeleteObject(p);
+}
+
+static const char *book_author_line(const PtLibBook *b, char *buf, size_t cap) {
+    int a;
+    buf[0] = '\0';
+    for (a = 0; a < b->author_count; ++a) {
+        char one[PT_AUTHOR_MAX];
+        if (a) {
+            strncat(buf, ", ", cap - strlen(buf) - 1);
+        }
+        if (pt_author_format(&b->authors[a], g.settings.author_display, one, sizeof(one)) > 0) {
+            strncat(buf, one, cap - strlen(buf) - 1);
+        }
+    }
+    if (!buf[0]) {
+        snprintf(buf, cap, "Неизвестный автор");
+    }
+    return buf;
+}
+
+/* --- library views ----------------------------------------------------- */
+#define PT_LIB_VIEW_MODE_ALL 0
+#define PT_LIB_VIEW_MODE_AUTHORS 1
+#define PT_LIB_VIEW_MODE_SERIES 2
+#define PT_LIB_VIEW_MODE_RECENT 3
+#define PT_LIB_VIEW_MODE_UNREAD 4
+#define PT_LIB_VIEW_MODE_COUNT 5
+
+/* Порядок книг для каждого вида библиотеки: индексы в lib.books. */
+static int g_lib_sorted[PT_LIB_BOOKS_MAX]; /* полный порядок вида */
+static int g_lib_sorted_count;
+static int g_lib_order[PT_LIB_BOOKS_MAX]; /* после фильтра поиска */
+static int g_lib_order_count;
+static int g_lib_mode = PT_LIB_VIEW_MODE_ALL;
+static int g_lib_scroll;
+static char g_lib_filter[96]; /* UTF-8: сужает список при наборе */
+static int g_lib_page_rows = 8; /* видимых строк, для PgUp/PgDn */
+
+static void apply_library_filter(void);
+static const char *book_author_line(const PtLibBook *b, char *buf, size_t cap);
+
+static void refresh_indices(void) {
+    g.index_count = pt_library_list(&g.lib, PT_LIB_VIEW_TITLES, g.indices, PT_LIB_BOOKS_MAX);
+}
+
+/* Сравнение по названию без учёта регистра (для UTF-8 достаточно байтового). */
+static int title_cmp(const PtLibBook *a, const PtLibBook *b) {
+    const unsigned char *x = (const unsigned char *)a->title;
+    const unsigned char *y = (const unsigned char *)b->title;
+    while (*x && *y) {
+        unsigned char cx = *x;
+        unsigned char cy = *y;
+        if (cx >= 'A' && cx <= 'Z') {
+            cx = (unsigned char)(cx - 'A' + 'a');
+        }
+        if (cy >= 'A' && cy <= 'Z') {
+            cy = (unsigned char)(cy - 'A' + 'a');
+        }
+        if (cx != cy) {
+            return (int)cx - (int)cy;
+        }
+        ++x;
+        ++y;
+    }
+    return (int)*x - (int)*y;
+}
+
+static const char *first_author_key(const PtLibBook *b) {
+    if (b->author_count > 0 && b->authors[0].match_key[0]) {
+        return b->authors[0].match_key;
+    }
+    return "яяяя|";
+}
+
+/* Заполняет g_lib_order для выбранного вида. */
+static void build_library_order(int mode) {
+    int i, j;
+    int n = g.lib.book_count;
+    if (n > PT_LIB_BOOKS_MAX) {
+        n = PT_LIB_BOOKS_MAX;
+    }
+    for (i = 0; i < n; ++i) {
+        g_lib_order[i] = i;
+    }
+    g_lib_order_count = n;
+
+    for (i = 0; i < n; ++i) {
+        for (j = i + 1; j < n; ++j) {
+            const PtLibBook *a = &g.lib.books[g_lib_order[i]];
+            const PtLibBook *b = &g.lib.books[g_lib_order[j]];
+            int swap = 0;
+            switch (mode) {
+            case PT_LIB_VIEW_MODE_AUTHORS: {
+                int cmp = strcmp(first_author_key(a), first_author_key(b));
+                swap = cmp > 0 || (cmp == 0 && title_cmp(a, b) > 0);
+                break;
+            }
+            case PT_LIB_VIEW_MODE_SERIES: {
+                const char *sa = a->series[0] ? a->series : "\xff\xff";
+                const char *sb = b->series[0] ? b->series : "\xff\xff";
+                int cmp = strcmp(sa, sb);
+                if (cmp == 0) {
+                    if (a->series_num != b->series_num) {
+                        swap = a->series_num > b->series_num;
+                    } else {
+                        swap = title_cmp(a, b) > 0;
+                    }
+                } else {
+                    swap = cmp > 0;
+                }
+                break;
+            }
+            case PT_LIB_VIEW_MODE_RECENT:
+                swap = b->mtime > a->mtime;
+                break;
+            case PT_LIB_VIEW_MODE_UNREAD:
+                /* сначала то, что ещё не открывали: по дате файла */
+                swap = b->mtime > a->mtime;
+                break;
+            default:
+                swap = title_cmp(a, b) > 0;
+                break;
+            }
+            if (swap) {
+                int t = g_lib_order[i];
+                g_lib_order[i] = g_lib_order[j];
+                g_lib_order[j] = t;
+            }
+        }
+    }
+
+    if (mode == PT_LIB_VIEW_MODE_UNREAD) {
+        /* неоткрытые — те, чего нет в last_book; остальные в конце */
+        int out = 0;
+        int tmp[PT_LIB_BOOKS_MAX];
+        for (i = 0; i < n; ++i) {
+            if (strcmp(g.lib.books[g_lib_order[i]].doc_id, g.settings.last_book) != 0) {
+                tmp[out++] = g_lib_order[i];
+            }
+        }
+        for (i = 0; i < n; ++i) {
+            if (strcmp(g.lib.books[g_lib_order[i]].doc_id, g.settings.last_book) == 0) {
+                tmp[out++] = g_lib_order[i];
+            }
+        }
+        for (i = 0; i < n; ++i) {
+            g_lib_order[i] = tmp[i];
+        }
+    }
+
+    g_lib_sorted_count = g_lib_order_count;
+    for (i = 0; i < g_lib_sorted_count; ++i) {
+        g_lib_sorted[i] = g_lib_order[i];
+    }
+    apply_library_filter();
+}
+
+static int utf8_contains_ci(const char *hay, const char *needle) {
+    wchar_t wh[512];
+    wchar_t wn[128];
+    if (!needle || !needle[0]) {
+        return 1;
+    }
+    if (!hay || !hay[0]) {
+        return 0;
+    }
+    utf8_to_wide(hay, wh, 512);
+    utf8_to_wide(needle, wn, 128);
+    CharLowerW(wh);
+    CharLowerW(wn);
+    return wcsstr(wh, wn) != NULL;
+}
+
+static int book_matches_filter(const PtLibBook *b) {
+    char auth[256];
+    if (!g_lib_filter[0]) {
+        return 1;
+    }
+    if (utf8_contains_ci(b->title, g_lib_filter)) {
+        return 1;
+    }
+    if (utf8_contains_ci(b->series, g_lib_filter)) {
+        return 1;
+    }
+    book_author_line(b, auth, sizeof(auth));
+    return utf8_contains_ci(auth, g_lib_filter);
+}
+
+static void apply_library_filter(void) {
+    int i;
+    g_lib_order_count = 0;
+    for (i = 0; i < g_lib_sorted_count; ++i) {
+        const PtLibBook *b = &g.lib.books[g_lib_sorted[i]];
+        if (book_matches_filter(b)) {
+            g_lib_order[g_lib_order_count++] = g_lib_sorted[i];
+        }
+    }
+    if (g_lib_scroll < 0) {
+        g_lib_scroll = 0;
+    }
+    if (g_lib_scroll > 0 && g_lib_scroll >= g_lib_order_count) {
+        g_lib_scroll = g_lib_order_count > 0 ? g_lib_order_count - 1 : 0;
+    }
+}
+
+static void lib_scroll_by(int delta) {
+    g_lib_scroll += delta;
+    if (g_lib_scroll < 0) {
+        g_lib_scroll = 0;
+    }
+    if (g_lib_scroll > g_lib_order_count - 1) {
+        g_lib_scroll = g_lib_order_count > 0 ? g_lib_order_count - 1 : 0;
+    }
+}
+
+static void lib_filter_clear(void) {
+    g_lib_filter[0] = '\0';
+    apply_library_filter();
+    g_lib_scroll = 0;
+}
+
+static void lib_filter_backspace(void) {
+    size_t n = strlen(g_lib_filter);
+    if (n == 0) {
+        return;
+    }
+    while (n > 0 && (unsigned char)g_lib_filter[n - 1] >= 0x80 &&
+           ((unsigned char)g_lib_filter[n - 1] & 0xC0) == 0x80) {
+        --n;
+    }
+    if (n > 0) {
+        --n;
+    }
+    g_lib_filter[n] = '\0';
+    apply_library_filter();
+    g_lib_scroll = 0;
+}
+
+static void lib_filter_append_wchar(wchar_t ch) {
+    char utf8[8];
+    wchar_t one[2];
+    int n;
+    size_t cur;
+    if (ch < 32) {
+        return;
+    }
+    one[0] = ch;
+    one[1] = 0;
+    n = WideCharToMultiByte(CP_UTF8, 0, one, 1, utf8, (int)sizeof(utf8) - 1, NULL, NULL);
+    if (n <= 0) {
+        return;
+    }
+    utf8[n] = '\0';
+    cur = strlen(g_lib_filter);
+    if (cur + (size_t)n >= sizeof(g_lib_filter)) {
+        return;
+    }
+    memcpy(g_lib_filter + cur, utf8, (size_t)n + 1);
+    apply_library_filter();
+    g_lib_scroll = 0;
+}
+
+/* Recently added: newest mtime first. */
+static void refresh_recent(void) {
+    int i, j;
+    int order[PT_LIB_BOOKS_MAX];
+    int n = g.lib.book_count > PT_LIB_BOOKS_MAX ? PT_LIB_BOOKS_MAX : g.lib.book_count;
+    for (i = 0; i < n; ++i) {
+        order[i] = i;
+    }
+    for (i = 0; i < n; ++i) {
+        for (j = i + 1; j < n; ++j) {
+            if (g.lib.books[order[j]].mtime > g.lib.books[order[i]].mtime) {
+                int t = order[i];
+                order[i] = order[j];
+                order[j] = t;
+            }
+        }
+    }
+    g.recent_count = n < 12 ? n : 12;
+    for (i = 0; i < g.recent_count; ++i) {
+        g.recent[i] = order[i];
+    }
+    for (i = g.recent_count; i < 12; ++i) {
+        g.recent[i] = -1;
+    }
+}
+
+static int find_by_docid(const char *docid) {
+    int i;
+    if (!docid || !docid[0]) {
+        return -1;
+    }
+    for (i = 0; i < g.lib.book_count; ++i) {
+        if (strcmp(g.lib.books[i].doc_id, docid) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void rescan(void) {
+    pt_library_init(&g.lib, g.settings.books_root);
+    g.lib.author_display = g.settings.author_display;
+    (void)pt_library_scan(&g.lib);
+    refresh_indices();
+    refresh_recent();
+    g.last_book = find_by_docid(g.settings.last_book);
+    cover_cache_clear();
+}
+
+/* --- reading ----------------------------------------------------------- */
+static void close_book(void) {
+    free(g.text);
+    g.text = NULL;
+    g.text_len = 0;
+    free(g.line_offsets);
+    g.line_offsets = NULL;
+    g.line_count = 0;
+    free(g.page_offsets);
+    g.page_offsets = NULL;
+    g.page_count = 0;
+    g.page = 0;
+}
+
+#define PT_MAX_READ_WIDTH 760 /* комфортная длина строки даже в развёрнутом окне */
+
+static RECT reader_rect(void) {
+    RECT rc, out;
+    int width;
+    GetClientRect(g.hwnd, &rc);
+    width = rc.right - 112;
+    if (width > PT_MAX_READ_WIDTH) {
+        width = PT_MAX_READ_WIDTH;
+    }
+    out.left = (rc.right - width) / 2;
+    out.right = out.left + width;
+    out.top = 72;
+    out.bottom = rc.bottom - 56; /* запас под футер и нижнее поле */
+    if (width < 200) {
+        out.left = 16;
+        out.right = rc.right - 16;
+    }
+    return out;
+}
+
+/* Re-flow text for the current window size and font. Keeps the reading
+ * position as a fraction of the book so a resize does not lose the place. */
+static void layout_text(void) {
+    RECT r;
+    HDC dc;
+    int lines_per_page;
+    int line_h;
+    double at;
+    int target_page;
+
+    if (!g.text || g.text_len == 0) {
+        return;
+    }
+    r = reader_rect();
+    if (r.right - r.left < 80 || r.bottom - r.top < 40) {
+        return;
+    }
+    at = (g.page_count > 1) ? (double)g.page / (double)(g.page_count - 1) : 0.0;
+
+    if (!g.line_offsets) {
+        g.line_offsets = (size_t *)malloc(sizeof(size_t) * PT_MAX_LINES);
+        if (!g.line_offsets) {
+            return;
+        }
+    }
+    if (!g.page_offsets) {
+        g.page_offsets = (size_t *)malloc(sizeof(size_t) * PT_MAX_PAGES);
+        if (!g.page_offsets) {
+            return;
+        }
+    }
+
+    dc = CreateCompatibleDC(NULL);
+    if (!dc) {
+        return;
+    }
+    SelectObject(dc, g.font_read);
+    SetTextCharacterExtra(dc, 0);
+    SetMapMode(dc, MM_TEXT);
+    measure_ctx_ok = 0;
+    g.line_count = pt_layout_lines(g.text, g.text_len, r.right - r.left, measure_text, dc,
+                                   g.line_offsets, PT_MAX_LINES);
+    DeleteDC(dc);
+    if (g.line_count <= 0) {
+        g.line_count = 0;
+        g.page_count = 1;
+        g.page = 0;
+        return;
+    }
+
+    SelectObject(dc, g.font_read);
+    line_h = g.settings.font_size + g.settings.font_size / 3;
+    {
+        TEXTMETRICW tm;
+        if (GetTextMetricsW(dc, &tm)) {
+            line_h = tm.tmHeight + tm.tmExternalLeading + 4;
+        }
+    }
+    if (line_h < 12) {
+        line_h = 12;
+    }
+    lines_per_page = (r.bottom - r.top) / line_h;
+    if (lines_per_page < 3) {
+        lines_per_page = 3;
+    }
+    g.line_h = line_h;
+    g.page_count = pt_layout_pages(g.text, g.text_len, g.line_offsets, g.line_count, lines_per_page,
+                                   measure_text, dc, g.page_offsets, PT_MAX_PAGES);
+    if (g.page_count < 1) {
+        g.page_count = 1;
+        g.page_offsets[0] = 0;
+        g.page_offsets[1] = g.text_len;
+    }
+    target_page = (int)(at * (double)(g.page_count > 1 ? g.page_count - 1 : 0) + 0.5);
+    if (target_page < 0) {
+        target_page = 0;
+    }
+    if (target_page >= g.page_count) {
+        target_page = g.page_count - 1;
+    }
+    g.page = target_page;
+    g.layout_width = r.right - r.left;
+    g.layout_height = r.bottom - r.top;
+    g.layout_font = g.settings.font_size;
+    g.lines_per_page = lines_per_page;
+}
+
+static void push_progress(void);
+
+static void open_book(int idx) {
+    const PtLibBook *b;
+    char *text = NULL;
+    size_t tlen = 0;
+    PtProgress remote;
+
+    if (idx < 0 || idx >= g.lib.book_count) {
+        return;
+    }
+    b = &g.lib.books[idx];
+    close_book();
+    if (pt_fb2_extract_text_file(b->path, &text, &tlen) != 0 || !text) {
+        toast("Не удалось открыть книгу");
+        return;
+    }
+    g.text = text;
+    g.text_len = tlen;
+    g.cur_book = idx;
+    g.page = 0;
+    g.page_count = 1;
+
+    strncpy(g.settings.last_book, b->doc_id, sizeof(g.settings.last_book) - 1);
+    g.last_book = idx; /* карточка «последняя открытая» на главном */
+    save_settings();
+
+    layout_text();
+
+    memset(&remote, 0, sizeof(remote));
+    if (pt_sync_pull(&g.settings, b->doc_id, &remote) == 0 && remote.percentage > 0.0) {
+        int page = (int)(remote.percentage *
+                             (double)(g.page_count > 1 ? g.page_count - 1 : 0) + 0.5);
+        if (page > 0 && page < g.page_count) {
+            g.page = page;
+        }
+        g.last_progress = remote.percentage;
+        strncpy(g.last_progress_doc, b->doc_id, sizeof(g.last_progress_doc) - 1);
+    } else {
+        g.last_progress = 0.0;
+        strncpy(g.last_progress_doc, b->doc_id, sizeof(g.last_progress_doc) - 1);
+    }
+    g.view = PT_VIEW_READ;
+}
+
+static void push_progress(void) {
+    PtProgress prog;
+    const PtLibBook *b;
+    if (!g.text || g.cur_book < 0 || g.cur_book >= g.lib.book_count) {
+        return;
+    }
+    b = &g.lib.books[g.cur_book];
+    memset(&prog, 0, sizeof(prog));
+    strncpy(prog.document_id, b->doc_id, sizeof(prog.document_id) - 1);
+    snprintf(prog.progress, sizeof(prog.progress), "page:%d", g.page);
+    strncpy(prog.device, g.settings.device_name, sizeof(prog.device) - 1);
+    strncpy(prog.device_id, "win32", sizeof(prog.device_id) - 1);
+    prog.percentage = (g.page_count > 1) ? (double)g.page / (double)(g.page_count - 1) : 0.0;
+    prog.updated_at = (long long)time(NULL);
+    g.last_progress = prog.percentage;
+    strncpy(g.last_progress_doc, b->doc_id, sizeof(g.last_progress_doc) - 1);
+    (void)pt_sync_push(&g.settings, &prog);
+}
+
+static void turn_page(int delta) {
+    int next = g.page + delta;
+    if (next < 0 || next >= g.page_count) {
+        return;
+    }
+    g.page = next;
+    InvalidateRect(g.hwnd, NULL, FALSE);
+}
+
+static void change_font(int delta) {
+    int before = g.settings.font_size;
+    g.settings.font_size += delta;
+    if (g.settings.font_size < PT_FS_MIN) {
+        g.settings.font_size = PT_FS_MIN;
+    }
+    if (g.settings.font_size > PT_FS_MAX) {
+        g.settings.font_size = PT_FS_MAX;
+    }
+    if (g.settings.font_size == before) {
+        return;
+    }
+    make_fonts();
+    if (g.text) {
+        layout_text();
+    }
+    save_settings();
+    InvalidateRect(g.hwnd, NULL, FALSE);
+}
+
+/* --- painting: home ---------------------------------------------------- */
+static int hit_last;
+static int hit_recent[12];
+static RECT last_rect;
+static RECT btn_settings;
+static RECT btn_library;
+static RECT btn_rescan;
+static RECT recent_strip_rect;
+
+static void paint_home(HDC dc, RECT client) {
+    int pad = 40;
+    int y = 28;
+    wchar_t w[1024];
+    char line[512];
+    RECT rc;
+    HBRUSH bg = CreateSolidBrush(C_BG);
+
+    FillRect(dc, &client, bg);
+    DeleteObject(bg);
+
+    rc.left = pad;
+    rc.top = y;
+    rc.right = client.right - 220;
+    rc.bottom = y + 34;
+    draw_text(dc, L"ptreader", &rc, g.font_title, C_TEXT, DT_LEFT | DT_SINGLELINE);
+
+    /* кнопки справа: широкие hit-зоны (раньше «Настройки» были ~64 px). */
+    {
+        int gap = 10;
+        int bw_settings = 120;
+        int bw_library = 120;
+        int bw_rescan = 110;
+        int x = client.right - pad;
+
+        btn_settings.right = x;
+        btn_settings.left = x - bw_settings;
+        btn_settings.top = y;
+        btn_settings.bottom = y + 40;
+        x = btn_settings.left - gap;
+
+        btn_library.right = x;
+        btn_library.left = x - bw_library;
+        btn_library.top = y;
+        btn_library.bottom = y + 40;
+        x = btn_library.left - gap;
+
+        btn_rescan.right = x;
+        btn_rescan.left = x - bw_rescan;
+        btn_rescan.top = y;
+        btn_rescan.bottom = y + 40;
+    }
+    round_rect(dc, &btn_rescan, 8, C_PANEL_HI, C_LINE);
+    draw_text(dc, L"Обновить", &btn_rescan, g.font_small, C_TEXT,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    round_rect(dc, &btn_library, 8, C_PANEL_HI, C_LINE);
+    draw_text(dc, L"Библиотека", &btn_library, g.font_small, C_TEXT,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    round_rect(dc, &btn_settings, 8, C_PANEL_HI, C_LINE);
+    draw_text(dc, L"Настройки", &btn_settings, g.font_small, C_TEXT,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    rc.left = pad;
+    rc.right = client.right - pad;
+    rc.top = y + 26;
+    rc.bottom = rc.top + 20;
+    draw_text(dc, L"Чтение без лишнего", &rc, g.font_small, C_ACCENT_DIM, DT_LEFT | DT_SINGLELINE);
+    y += 68;
+
+    hit_last = 0;
+    last_rect.left = last_rect.top = last_rect.right = last_rect.bottom = 0;
+
+    if (g.last_book >= 0 && g.last_book < g.lib.book_count) {
+        const PtLibBook *b = &g.lib.books[g.last_book];
+        RECT card;
+        int cover_w = 150;
+        int cover_h = 220;
+        HBITMAP bmp;
+        int bw = 0, bh = 0;
+
+        card.left = pad;
+        card.top = y;
+        card.right = client.right - pad;
+        card.bottom = y + cover_h + 40;
+        round_rect(dc, &card, 16, C_PANEL, C_LINE);
+        last_rect = card;
+        hit_last = 1;
+
+        bmp = cover_for(b, cover_w, cover_h, &bw, &bh);
+        {
+            RECT cr;
+            cr.left = card.left + 20;
+            cr.top = card.top + 20;
+            cr.right = cr.left + cover_w;
+            cr.bottom = cr.top + cover_h;
+            if (bmp) {
+                HDC mdc = CreateCompatibleDC(dc);
+                HGDIOBJ old = SelectObject(mdc, bmp);
+                SetStretchBltMode(dc, HALFTONE);
+                StretchBlt(dc, cr.left, cr.top, bw, bh, mdc, 0, 0, bw, bh, SRCCOPY);
+                SelectObject(mdc, old);
+                DeleteDC(mdc);
+                cr.right = cr.left + bw;
+                cr.bottom = cr.top + bh;
+            } else {
+                round_rect(dc, &cr, 10, C_PANEL_HI, C_LINE);
+                draw_text(dc, L"нет обложки", &cr, g.font_small, C_TEXT_DIM,
+                          DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+        }
+
+        {
+            int tx = card.left + cover_w + 44;
+            RECT tr;
+            char authbuf[256];
+            tr.left = tx;
+            tr.top = card.top + 28;
+            tr.right = card.right - 24;
+            tr.bottom = tr.top + 34;
+            utf8_to_wide(b->title[0] ? b->title : "Без названия", w, 1024);
+            draw_text(dc, w, &tr, g.font_title, C_TEXT,
+                      DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+
+            book_author_line(b, authbuf, sizeof(authbuf));
+            utf8_to_wide(authbuf, w, 1024);
+            tr.top = tr.bottom + 6;
+            tr.bottom = tr.top + 22;
+            draw_text(dc, w, &tr, g.font_ui, C_TEXT_DIM, DT_LEFT | DT_SINGLELINE);
+
+            tr.top = tr.bottom + 26;
+            tr.bottom = tr.top + 8;
+            fill_rect(dc, &tr, C_PANEL_HI);
+            {
+                RECT fill = tr;
+                double pct = 0.0;
+                /* Нельзя звать sync из WM_PAINT: при недоступном сервере UI
+                 * зависает на sync_timeout_ms и клики по «Настройки» «мёртвые». */
+                if (g.last_progress_doc[0] &&
+                    strcmp(g.last_progress_doc, b->doc_id) == 0) {
+                    pct = g.last_progress;
+                }
+                if (pct < 0.0) {
+                    pct = 0.0;
+                }
+                if (pct > 1.0) {
+                    pct = 1.0;
+                }
+                fill.right = fill.left + (int)((tr.right - tr.left) * pct);
+                if (fill.right > fill.left) {
+                    fill_rect(dc, &fill, C_ACCENT);
+                }
+                snprintf(line, sizeof(line), "FB2   %.0f%%", pct * 100.0);
+                utf8_to_wide(line, w, 1024);
+                tr.top = tr.bottom + 10;
+                tr.bottom = tr.top + 20;
+                draw_text(dc, w, &tr, g.font_small, C_ACCENT, DT_LEFT | DT_SINGLELINE);
+            }
+        }
+        y = card.bottom + 44;
+    } else {
+        RECT card;
+        card.left = pad;
+        card.top = y;
+        card.right = client.right - pad;
+        card.bottom = y + 120;
+        round_rect(dc, &card, 16, C_PANEL, C_LINE);
+        draw_text(dc, L"Откройте любую книгу — она появится здесь", &card, g.font_ui, C_TEXT_DIM,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        y = card.bottom + 44;
+    }
+
+    /* recent strip */
+    {
+        RECT tr;
+        tr.left = pad;
+        tr.top = y;
+        tr.right = client.right - pad;
+        tr.bottom = y + 26;
+        draw_text(dc, L"Последние добавленные", &tr, g.font_ui, C_TEXT, DT_LEFT | DT_SINGLELINE);
+        y = tr.bottom + 14;
+    }
+    {
+        int i;
+        int cw = 104, ch = 148, gap = 18;
+        int x = pad;
+        memset(hit_recent, 0, sizeof(hit_recent));
+        recent_strip_rect.left = pad;
+        recent_strip_rect.top = y;
+        recent_strip_rect.right = client.right - pad;
+        recent_strip_rect.bottom = y + ch;
+        for (i = 0; i < g.recent_count; ++i) {
+            int idx = g.recent[i];
+            const PtLibBook *b = &g.lib.books[idx];
+            RECT cr;
+            HBITMAP bmp;
+            int bw = 0, bh = 0;
+            if (x + cw > client.right - pad) {
+                break;
+            }
+            cr.left = x;
+            cr.top = y;
+            cr.right = x + cw;
+            cr.bottom = y + ch;
+            round_rect(dc, &cr, 8, C_PANEL, C_LINE);
+            bmp = cover_for(b, cw - 12, ch - 12, &bw, &bh);
+            if (bmp) {
+                /* вписываем обложку по центру карточки, не растягивая */
+                int ox = cr.left + (cw - bw) / 2;
+                int oy = cr.top + 6;
+                HDC mdc = CreateCompatibleDC(dc);
+                HGDIOBJ old = SelectObject(mdc, bmp);
+                SetStretchBltMode(dc, HALFTONE);
+                StretchBlt(dc, ox, oy, bw, bh, mdc, 0, 0, bw, bh, SRCCOPY);
+                SelectObject(mdc, old);
+                DeleteDC(mdc);
+            } else {
+                RECT in = cr;
+                in.left += 6;
+                in.top += 6;
+                in.right -= 6;
+                in.bottom -= 6;
+                round_rect(dc, &in, 6, C_PANEL_HI, C_PANEL_HI);
+                utf8_to_wide(b->title[0] ? b->title : "?", w, 1024);
+                draw_text(dc, w, &in, g.font_small, C_TEXT_DIM,
+                          DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
+            }
+            hit_recent[idx] = 1;
+            x += cw + gap;
+        }
+        y += ch + 12;
+    }
+
+    if (g.toast[0] && GetTickCount() < g.toast_until) {
+        RECT tr;
+        utf8_to_wide(g.toast, w, 1024);
+        tr.left = pad;
+        tr.top = client.bottom - 40;
+        tr.right = client.right - pad;
+        tr.bottom = client.bottom - 14;
+        draw_text(dc, w, &tr, g.font_small, C_ACCENT, DT_LEFT | DT_SINGLELINE);
+    }
+}
+
+/* --- painting: reader -------------------------------------------------- */
+static RECT btn_back;
+static RECT btn_prev;
+static RECT btn_next;
+
+static void paint_reader(HDC dc, RECT client) {
+    RECT r = reader_rect();
+    int i;
+    int y;
+    int line_h;
+    int lines_per_page;
+    wchar_t w[2048];
+    char st[200];
+    const PtLibBook *b = (g.cur_book >= 0 && g.cur_book < g.lib.book_count)
+                             ? &g.lib.books[g.cur_book]
+                             : NULL;
+
+    fill_rect(dc, &client, C_BG);
+
+    /* top bar */
+    {
+        RECT top;
+        top.left = 0;
+        top.top = 0;
+        top.right = client.right;
+        top.bottom = 56;
+        fill_rect(dc, &top, C_PANEL);
+
+        btn_back.left = 16;
+        btn_back.top = 12;
+        btn_back.right = 116;
+        btn_back.bottom = 44;
+        round_rect(dc, &btn_back, 8, C_PANEL_HI, C_LINE);
+        draw_text(dc, L"← Библиотека", &btn_back, g.font_small, C_TEXT,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        if (b) {
+            RECT tr;
+            char title[512];
+            snprintf(title, sizeof(title), "%s", b->title[0] ? b->title : "Без названия");
+            utf8_to_wide(title, w, 2048);
+            tr.left = 132;
+            tr.top = 8;
+            tr.right = client.right - 260;
+            tr.bottom = 34;
+            draw_text(dc, w, &tr, g.font_ui, C_TEXT, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            {
+                char authbuf[256];
+                book_author_line(b, authbuf, sizeof(authbuf));
+                utf8_to_wide(authbuf, w, 2048);
+                tr.top = 30;
+                tr.bottom = 50;
+                draw_text(dc, w, &tr, g.font_small, C_TEXT_DIM,
+                          DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
+        }
+
+        btn_prev.left = client.right - 236;
+        btn_prev.top = 12;
+        btn_prev.right = client.right - 140;
+        btn_prev.bottom = 44;
+        btn_next.left = client.right - 132;
+        btn_next.top = 12;
+        btn_next.right = client.right - 16;
+        btn_next.bottom = 44;
+        round_rect(dc, &btn_prev, 8, C_PANEL_HI, C_LINE);
+        round_rect(dc, &btn_next, 8, C_PANEL_HI, C_LINE);
+        draw_text(dc, L"◀ Назад", &btn_prev, g.font_small, C_TEXT,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        draw_text(dc, L"Далее ▶", &btn_next, g.font_small, C_TEXT,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    if (!g.text) {
+        draw_text(dc, L"Книга не выбрана", &client, g.font_ui, C_TEXT_DIM,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        return;
+    }
+
+    /* text: one laid-out line at a time, clipped strictly to the reader area */
+    line_h = g.line_h > 0 ? g.line_h : g.settings.font_size + g.settings.font_size / 3;
+    y = r.top;
+    {
+        int first_line = -1;
+        int k;
+        size_t page_start = g.page_offsets[g.page];
+        size_t page_end = g.page_offsets[g.page + 1];
+
+        for (k = 0; k < g.line_count; ++k) {
+            if (g.line_offsets[k] >= page_start && g.line_offsets[k] < page_end) {
+                first_line = k;
+                break;
+            }
+        }
+        if (first_line < 0) {
+            first_line = g.line_count;
+        }
+        SelectObject(dc, g.font_read);
+        SetTextColor(dc, C_TEXT);
+        SetBkMode(dc, TRANSPARENT);
+        {
+            HRGN clip = CreateRectRgn(r.left, r.top, r.right, r.bottom);
+            SelectClipRgn(dc, clip);
+            for (i = 0; first_line + i < g.line_count; ++i) {
+                int li = first_line + i;
+                size_t a = g.line_offsets[li];
+                size_t bnd = g.line_offsets[li + 1];
+                int wn;
+                if (a >= page_end || y + line_h > r.bottom) {
+                    break; /* никогда не вылезаем за нижнюю границу */
+                }
+                if (bnd > page_end) {
+                    bnd = page_end;
+                }
+                if (bnd > a) {
+                    wn = MultiByteToWideChar(CP_UTF8, 0, g.text + a, (int)(bnd - a), w, 2047);
+                    if (wn > 0) {
+                        w[wn] = 0;
+                        TextOutW(dc, r.left, y, w, wn);
+                    }
+                }
+                y += line_h;
+            }
+            SelectClipRgn(dc, NULL);
+            DeleteObject(clip);
+        }
+    }
+
+    /* footer */
+    {
+        RECT f;
+        f.left = r.left;
+        f.right = r.right;
+        f.bottom = client.bottom - 14;
+        f.top = f.bottom - 22;
+        snprintf(st, sizeof(st), "%d / %d", g.page + 1, g.page_count);
+        utf8_to_wide(st, w, 2048);
+        draw_text(dc, w, &f, g.font_small, C_TEXT_DIM, DT_LEFT | DT_SINGLELINE);
+
+        f.left = r.right - 220;
+        snprintf(st, sizeof(st), "шрифт %d   стрелки ← →", g.settings.font_size);
+        utf8_to_wide(st, w, 2048);
+        draw_text(dc, w, &f, g.font_small, C_TEXT_DIM, DT_RIGHT | DT_SINGLELINE);
+    }
+}
+
+/* --- painting: library ------------------------------------------------- */
+/* Геометрия интерактивных элементов для автоматических тестов.
+ * Тесты не должны угадывать пиксели: они читают этот отчёт. */
+static void write_ui_report(const char *path);
+static RECT lib_tabs[PT_LIB_VIEW_MODE_COUNT];
+static RECT lib_row_rects[PT_LIB_BOOKS_MAX];
+static int lib_row_books[PT_LIB_BOOKS_MAX];
+static int lib_row_count;
+static RECT lib_back;
+static int lib_rows_top;
+
+/* Отладочный дамп геометрии: координаты вкладок и первых строк.
+ * Нужен тестам, которые кликают по интерфейсу, — угадывать пиксели нельзя. */
+static void lib_dump_geometry(const RECT *client, const char *report_path);
+
+static const wchar_t *lib_mode_title(int mode) {
+    switch (mode) {
+    case PT_LIB_VIEW_MODE_AUTHORS:
+        return L"По авторам";
+    case PT_LIB_VIEW_MODE_SERIES:
+        return L"По сериям";
+    case PT_LIB_VIEW_MODE_RECENT:
+        return L"Недавние";
+    case PT_LIB_VIEW_MODE_UNREAD:
+        return L"Не прочитанные";
+    default:
+        return L"Все книги";
+    }
+}
+
+static const char *lib_mode_key(int mode) {
+    switch (mode) {
+    case PT_LIB_VIEW_MODE_AUTHORS:
+        return "authors";
+    case PT_LIB_VIEW_MODE_SERIES:
+        return "series";
+    case PT_LIB_VIEW_MODE_RECENT:
+        return "recent";
+    case PT_LIB_VIEW_MODE_UNREAD:
+        return "unread";
+    default:
+        return "all";
+    }
+}
+
+static void paint_library(HDC dc, RECT client) {
+    int pad = 32;
+    int y = 24;
+    int i;
+    int mode;
+    wchar_t w[512];
+    char authbuf[256];
+
+    fill_rect(dc, &client, C_BG);
+    lib_row_count = 0;
+
+    /* шапка */
+    {
+        RECT tr;
+        tr.left = pad;
+        tr.top = y;
+        tr.right = client.right - pad - 180;
+        tr.bottom = y + 34;
+        draw_text(dc, L"Библиотека", &tr, g.font_title, C_TEXT, DT_LEFT | DT_SINGLELINE);
+
+        lib_back.left = client.right - pad - 168;
+        lib_back.top = y + 2;
+        lib_back.right = client.right - pad;
+        lib_back.bottom = y + 34;
+        round_rect(dc, &lib_back, 8, C_PANEL_HI, C_LINE);
+        draw_text(dc, L"← На главный", &lib_back, g.font_small, C_TEXT,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        y = tr.bottom + 14;
+    }
+
+    /* вкладки видов */
+    {
+        int x = pad;
+        int tab_w;
+        for (mode = 0; mode < PT_LIB_VIEW_MODE_COUNT; ++mode) {
+            int tw = 0;
+            SIZE sz;
+            SelectObject(dc, g.font_small);
+            GetTextExtentPoint32W(dc, lib_mode_title(mode),
+                                  (int)wcslen(lib_mode_title(mode)), &sz);
+            tw = sz.cx + 28;
+            tab_w = tw;
+            lib_tabs[mode].left = x;
+            lib_tabs[mode].top = y;
+            lib_tabs[mode].right = x + tab_w;
+            lib_tabs[mode].bottom = y + 30;
+            if (mode == g_lib_mode) {
+                round_rect(dc, &lib_tabs[mode], 15, C_ACCENT_DIM, C_ACCENT);
+            } else {
+                round_rect(dc, &lib_tabs[mode], 15, C_PANEL, C_LINE);
+            }
+            draw_text(dc, lib_mode_title(mode), &lib_tabs[mode], g.font_small, C_TEXT,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            x += tab_w + 8;
+        }
+        y = lib_tabs[0].bottom + 12;
+    }
+
+    /* строка поиска: печатаешь — список сужается */
+    {
+        RECT sr;
+        char line[160];
+        sr.left = pad;
+        sr.top = y;
+        sr.right = client.right - pad;
+        sr.bottom = y + 28;
+        round_rect(dc, &sr, 8, C_PANEL, C_LINE);
+        if (g_lib_filter[0]) {
+            snprintf(line, sizeof(line), "Поиск: %s", g_lib_filter);
+        } else {
+            snprintf(line, sizeof(line), "Поиск: начните вводить название, автора или серию…");
+        }
+        utf8_to_wide(line, w, 512);
+        {
+            RECT tr = sr;
+            tr.left += 12;
+            tr.right -= 12;
+            draw_text(dc, w, &tr, g.font_small, g_lib_filter[0] ? C_ACCENT : C_TEXT_DIM,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+        y = sr.bottom + 12;
+    }
+
+    /* список */
+    lib_rows_top = y;
+    {
+        int row_h = 58;
+        int visible_bottom = client.bottom - 24;
+        int idx = 0;
+        const char *prev_group = "";
+        g_lib_page_rows = (visible_bottom - lib_rows_top) / row_h;
+        if (g_lib_page_rows < 1) {
+            g_lib_page_rows = 1;
+        }
+        for (i = g_lib_scroll; i < g_lib_order_count; ++i) {
+            const PtLibBook *b = &g.lib.books[g_lib_order[i]];
+            const char *group = NULL;
+
+            if (y + row_h > visible_bottom) {
+                break;
+            }
+
+            /* Заголовок группы в режимах «по авторам» и «по сериям». */
+            if (g_lib_mode == PT_LIB_VIEW_MODE_AUTHORS) {
+                group = first_author_key(b);
+            } else if (g_lib_mode == PT_LIB_VIEW_MODE_SERIES) {
+                group = b->series[0] ? b->series : "Без серии";
+            }
+            if (group && strcmp(group, prev_group) != 0) {
+                RECT gr;
+                char gname[256];
+                gr.left = pad;
+                gr.top = y;
+                gr.right = client.right - pad;
+                gr.bottom = y + 24;
+                if (g_lib_mode == PT_LIB_VIEW_MODE_AUTHORS && b->author_count > 0) {
+                    pt_author_format(&b->authors[0], g.settings.author_display, gname,
+                                     sizeof(gname));
+                } else {
+                    snprintf(gname, sizeof(gname), "%s", group);
+                }
+                utf8_to_wide(gname, w, 512);
+                draw_text(dc, w, &gr, g.font_ui, C_ACCENT, DT_LEFT | DT_SINGLELINE);
+                y = gr.bottom + 2;
+                prev_group = group;
+                if (y + row_h > visible_bottom) {
+                    break;
+                }
+            }
+
+            {
+                RECT row;
+                int cover_w = 34;
+                int cover_h = 48;
+                HBITMAP bmp;
+                int bw = 0, bh = 0;
+
+                row.left = pad;
+                row.top = y;
+                row.right = client.right - pad;
+                row.bottom = y + row_h - 6;
+                round_rect(dc, &row, 8, C_PANEL, C_PANEL);
+
+                bmp = cover_for(b, cover_w, cover_h, &bw, &bh);
+                {
+                    RECT cr;
+                    cr.left = row.left + 10;
+                    cr.top = row.top + 4;
+                    if (bmp) {
+                        HDC mdc = CreateCompatibleDC(dc);
+                        HGDIOBJ old = SelectObject(mdc, bmp);
+                        SetStretchBltMode(dc, HALFTONE);
+                        StretchBlt(dc, cr.left, cr.top, bw, bh, mdc, 0, 0, bw, bh, SRCCOPY);
+                        SelectObject(mdc, old);
+                        DeleteDC(mdc);
+                    } else {
+                        cr.right = cr.left + cover_w;
+                        cr.bottom = cr.top + cover_h;
+                        round_rect(dc, &cr, 4, C_PANEL_HI, C_PANEL_HI);
+                    }
+                }
+
+                {
+                    RECT tr;
+                    tr.left = row.left + cover_w + 26;
+                    tr.right = row.right - 12;
+                    tr.top = row.top + 6;
+                    tr.bottom = tr.top + 22;
+                    utf8_to_wide(b->title[0] ? b->title : b->path, w, 512);
+                    draw_text(dc, w, &tr, g.font_ui, C_TEXT,
+                              DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+                    book_author_line(b, authbuf, sizeof(authbuf));
+                    if (b->series[0]) {
+                        char both[320];
+                        if (b->series_num > 0) {
+                            snprintf(both, sizeof(both), "%s  •  %s #%d", authbuf, b->series,
+                                     b->series_num);
+                        } else {
+                            snprintf(both, sizeof(both), "%s  •  %s", authbuf, b->series);
+                        }
+                        utf8_to_wide(both, w, 512);
+                    } else {
+                        utf8_to_wide(authbuf, w, 512);
+                    }
+                    tr.top = tr.bottom + 2;
+                    tr.bottom = tr.top + 20;
+                    draw_text(dc, w, &tr, g.font_small, C_TEXT_DIM,
+                              DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                }
+
+                lib_row_rects[lib_row_count] = row;
+                lib_row_books[lib_row_count] = g_lib_order[i];
+                lib_row_count++;
+                y += row_h;
+                idx++;
+            }
+        }
+        if (lib_row_count == 0) {
+            RECT er;
+            er.left = pad;
+            er.top = y + 20;
+            er.right = client.right - pad;
+            er.bottom = er.top + 26;
+            draw_text(dc,
+                      g_lib_filter[0] ? L"Ничего не найдено по запросу" : L"Книги не найдены", &er,
+                      g.font_ui, C_TEXT_DIM, DT_LEFT | DT_SINGLELINE);
+        }
+        (void)idx;
+    }
+
+    if (g.toast[0] && GetTickCount() < g.toast_until) {
+        RECT tr;
+        utf8_to_wide(g.toast, w, 512);
+        tr.left = pad;
+        tr.right = client.right - pad;
+        tr.bottom = client.bottom - 10;
+        tr.top = tr.bottom - 20;
+        draw_text(dc, w, &tr, g.font_small, C_ACCENT, DT_LEFT | DT_SINGLELINE);
+    }
+}
+
+/* --- painting: settings ------------------------------------------------ */
+static RECT set_font_minus;
+static RECT set_font_plus;
+static RECT set_folder;
+static RECT set_sync;
+static RECT set_back;
+
+static void paint_settings(HDC dc, RECT client) {
+    RECT rc;
+    int pad = 48;
+    int y = 28;
+    wchar_t w[1024];
+    char line[512];
+
+    fill_rect(dc, &client, C_BG);
+
+    rc.left = pad;
+    rc.top = y;
+    rc.right = client.right - pad;
+    rc.bottom = y + 34;
+    draw_text(dc, L"Настройки", &rc, g.font_title, C_TEXT, DT_LEFT | DT_SINGLELINE);
+    y += 56;
+
+    /* font size */
+    {
+        RECT row;
+        row.left = pad;
+        row.top = y;
+        row.right = client.right - pad;
+        row.bottom = y + 64;
+        round_rect(dc, &row, 12, C_PANEL, C_LINE);
+        rc = row;
+        rc.left += 20;
+        rc.right = rc.left + 260;
+        draw_text(dc, L"Размер шрифта", &rc, g.font_ui, C_TEXT,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        set_font_minus.left = row.right - 190;
+        set_font_minus.top = row.top + 14;
+        set_font_minus.right = set_font_minus.left + 40;
+        set_font_minus.bottom = row.bottom - 14;
+        set_font_plus.left = row.right - 56;
+        set_font_plus.top = set_font_minus.top;
+        set_font_plus.right = row.right - 16;
+        set_font_plus.bottom = set_font_minus.bottom;
+        round_rect(dc, &set_font_minus, 8, C_PANEL_HI, C_LINE);
+        round_rect(dc, &set_font_plus, 8, C_PANEL_HI, C_LINE);
+        draw_text(dc, L"−", &set_font_minus, g.font_ui, C_TEXT,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        draw_text(dc, L"+", &set_font_plus, g.font_ui, C_TEXT,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        snprintf(line, sizeof(line), "%d", g.settings.font_size);
+        utf8_to_wide(line, w, 1024);
+        rc.left = row.right - 148;
+        rc.right = row.right - 64;
+        draw_text(dc, w, &rc, g.font_ui, C_ACCENT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        y = row.bottom + 14;
+    }
+
+    /* books folder */
+    {
+        RECT row;
+        row.left = pad;
+        row.top = y;
+        row.right = client.right - pad;
+        row.bottom = y + 76;
+        round_rect(dc, &row, 12, C_PANEL, C_LINE);
+        rc = row;
+        rc.left += 20;
+        rc.top += 10;
+        rc.right = row.right - 180;
+        rc.bottom = rc.top + 22;
+        draw_text(dc, L"Папка с книгами", &rc, g.font_ui, C_TEXT, DT_LEFT | DT_SINGLELINE);
+
+        utf8_to_wide(g.settings.books_root, w, 1024);
+        rc.top = rc.bottom + 2;
+        rc.bottom = rc.top + 22;
+        draw_text(dc, w, &rc, g.font_small, C_TEXT_DIM,
+                  DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        set_folder.left = row.right - 160;
+        set_folder.top = row.top + 20;
+        set_folder.right = row.right - 20;
+        set_folder.bottom = row.bottom - 20;
+        round_rect(dc, &set_folder, 8, C_PANEL_HI, C_LINE);
+        draw_text(dc, L"Выбрать…", &set_folder, g.font_small, C_TEXT,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        y = row.bottom + 14;
+    }
+
+    /* sync */
+    {
+        RECT row;
+        row.left = pad;
+        row.top = y;
+        row.right = client.right - pad;
+        row.bottom = y + 96;
+        round_rect(dc, &row, 12, C_PANEL, C_LINE);
+        rc = row;
+        rc.left += 20;
+        rc.top += 10;
+        rc.right = row.right - 180;
+        rc.bottom = rc.top + 22;
+        draw_text(dc, L"Синхронизация", &rc, g.font_ui, C_TEXT, DT_LEFT | DT_SINGLELINE);
+
+        snprintf(line, sizeof(line), "%s", g.settings.sync_url[0] ? g.settings.sync_url : "не задана");
+        utf8_to_wide(line, w, 1024);
+        rc.top = rc.bottom + 2;
+        rc.bottom = rc.top + 20;
+        draw_text(dc, w, &rc, g.font_small, C_TEXT_DIM,
+                  DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        snprintf(line, sizeof(line), "пользователь: %s   токен: %s",
+                 g.settings.sync_user[0] ? g.settings.sync_user : "—",
+                 g.settings.sync_token[0] ? "задан" : "—");
+        utf8_to_wide(line, w, 1024);
+        rc.top = rc.bottom + 2;
+        rc.bottom = rc.top + 20;
+        draw_text(dc, w, &rc, g.font_small, C_TEXT_DIM, DT_LEFT | DT_SINGLELINE);
+
+        set_sync.left = row.right - 160;
+        set_sync.top = row.top + 30;
+        set_sync.right = row.right - 20;
+        set_sync.bottom = row.bottom - 30;
+        round_rect(dc, &set_sync, 8, C_PANEL_HI, C_LINE);
+        draw_text(dc, L"Проверить", &set_sync, g.font_small, C_TEXT,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        y = row.bottom + 24;
+    }
+
+    set_back.left = pad;
+    set_back.top = y;
+    set_back.right = pad + 160;
+    set_back.bottom = y + 36;
+    round_rect(dc, &set_back, 8, C_ACCENT_DIM, C_ACCENT);
+    draw_text(dc, L"← На главный", &set_back, g.font_ui, C_TEXT,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    if (g.toast[0] && GetTickCount() < g.toast_until) {
+        utf8_to_wide(g.toast, w, 1024);
+        rc.left = pad + 180;
+        rc.right = client.right - pad;
+        rc.top = set_back.top;
+        rc.bottom = set_back.bottom;
+        draw_text(dc, w, &rc, g.font_small, C_ACCENT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+}
+
+/* --- window ------------------------------------------------------------ */
+static void paint(HWND hwnd) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(hwnd, &ps);
+    RECT rc;
+    HDC mem;
+    HBITMAP back;
+    HGDIOBJ old;
+    GetClientRect(hwnd, &rc);
+
+    /* double buffer: no flicker while resizing */
+    mem = CreateCompatibleDC(dc);
+    back = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+    old = SelectObject(mem, back);
+
+    switch (g.view) {
+    case PT_VIEW_READ:
+        paint_reader(mem, rc);
+        break;
+    case PT_VIEW_SETTINGS:
+        paint_settings(mem, rc);
+        break;
+    case PT_VIEW_LIBRARY:
+        paint_library(mem, rc);
+        break;
+    default:
+        paint_home(mem, rc);
+        break;
+    }
+
+    BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(back);
+    DeleteDC(mem);
+    EndPaint(hwnd, &ps);
+
+    if (g.ui_report[0]) {
+        write_ui_report(g.ui_report);
+    }
+}
+
+static int point_in(RECT r, int x, int y) {
+    return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+}
+
+/* Геометрия интерактивных элементов для автоматических тестов:
+ * тесты не должны угадывать пиксели. */
+static void write_ui_report(const char *path) {
+    FILE *f;
+    int m;
+    if (!path || !path[0]) {
+        return;
+    }
+    f = fopen(path, "wb");
+    if (!f) {
+        return;
+    }
+    fprintf(f, "home.settings=%ld,%ld,%ld,%ld\n", (long)btn_settings.left,
+            (long)btn_settings.top, (long)btn_settings.right, (long)btn_settings.bottom);
+    fprintf(f, "home.library=%ld,%ld,%ld,%ld\n", (long)btn_library.left, (long)btn_library.top,
+            (long)btn_library.right, (long)btn_library.bottom);
+    fprintf(f, "home.rescan=%ld,%ld,%ld,%ld\n", (long)btn_rescan.left, (long)btn_rescan.top,
+            (long)btn_rescan.right, (long)btn_rescan.bottom);
+    fprintf(f, "home.last=%ld,%ld,%ld,%ld\n", (long)last_rect.left, (long)last_rect.top,
+            (long)last_rect.right, (long)last_rect.bottom);
+    for (m = 0; m < PT_LIB_VIEW_MODE_COUNT; ++m) {
+        fprintf(f, "library.tab.%s=%ld,%ld,%ld,%ld\n", lib_mode_key(m), (long)lib_tabs[m].left,
+                (long)lib_tabs[m].top, (long)lib_tabs[m].right, (long)lib_tabs[m].bottom);
+    }
+    fprintf(f, "library.back=%ld,%ld,%ld,%ld\n", (long)lib_back.left, (long)lib_back.top,
+            (long)lib_back.right, (long)lib_back.bottom);
+    for (m = 0; m < lib_row_count; ++m) {
+        fprintf(f, "library.row%d=%ld,%ld,%ld,%ld\n", m, (long)lib_row_rects[m].left,
+                (long)lib_row_rects[m].top, (long)lib_row_rects[m].right,
+                (long)lib_row_rects[m].bottom);
+    }
+    fprintf(f, "view=%d\nmode=%d\nbooks=%d\nrows=%d\n", g.view, g_lib_mode, g_lib_order_count,
+            lib_row_count);
+    fclose(f);
+}
+
+static void pick_folder(void) {
+    BROWSEINFOW bi;
+    LPITEMIDLIST pidl;
+    wchar_t wpath[MAX_PATH];
+    char path[MAX_PATH];
+    memset(&bi, 0, sizeof(bi));
+    bi.hwndOwner = g.hwnd;
+    bi.lpszTitle = L"Папка с книгами";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_USENEWUI;
+    pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) {
+        return;
+    }
+    if (!SHGetPathFromIDListW(pidl, wpath)) {
+        CoTaskMemFree(pidl);
+        return;
+    }
+    CoTaskMemFree(pidl);
+    wide_to_utf8(wpath, path, MAX_PATH);
+    strncpy(g.settings.books_root, path, sizeof(g.settings.books_root) - 1);
+    save_settings();
+    rescan();
+    g.view = PT_VIEW_HOME;
+    toast("Папка обновлена");
+}
+
+static void check_sync(void) {
+    int rc = pt_sync_health(&g.settings);
+    if (rc == 0) {
+        toast("Сервер синхронизации отвечает");
+    } else if (rc == 1) {
+        toast("Синхронизация не настроена");
+    } else {
+        toast("Сервер недоступен или сертификат не принят");
+    }
+}
+
+/* Возврат на главный: обновляем «последнюю открытую» и принудительно
+ * перерисовываем — иначе остаётся заглушка до F5/рескана. */
+static void go_home(void) {
+    if (g.view == PT_VIEW_READ) {
+        push_progress();
+    }
+    if (g.view == PT_VIEW_LIBRARY) {
+        lib_filter_clear();
+    }
+    g.last_book = find_by_docid(g.settings.last_book);
+    if (g.last_book < 0 && g.cur_book >= 0 && g.cur_book < g.lib.book_count) {
+        g.last_book = g.cur_book;
+    }
+    g.view = PT_VIEW_HOME;
+    InvalidateRect(g.hwnd, NULL, TRUE);
+}
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_CREATE:
+        return 0;
+    case WM_ERASEBKGND:
+        return 1; /* painted in WM_PAINT from a back buffer */
+    case WM_SIZE:
+        if (g.view == PT_VIEW_READ && g.text) {
+            RECT r = reader_rect();
+            if (r.right - r.left != g.layout_width || r.bottom - r.top != g.layout_height) {
+                layout_text();
+            }
+        }
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    case WM_PAINT:
+        paint(hwnd);
+        return 0;
+    case WM_LBUTTONDOWN: {
+        int x = GET_X_LPARAM(lParam);
+        int y = GET_Y_LPARAM(lParam);
+        if (g.view == PT_VIEW_HOME) {
+            /* Шапка и кнопки — раньше карточки. Hit-test кнопок первым. */
+            RECT header;
+            GetClientRect(hwnd, &header);
+            header.left = 0;
+            header.top = 0;
+            header.bottom = btn_settings.bottom + 12;
+            if (header.bottom < 80) {
+                header.bottom = 80;
+            }
+            if (point_in(btn_settings, x, y)) {
+                g.view = PT_VIEW_SETTINGS;
+                InvalidateRect(hwnd, NULL, TRUE);
+                return 0;
+            }
+            if (point_in(btn_library, x, y)) {
+                build_library_order(g_lib_mode);
+                g_lib_scroll = 0;
+                g.view = PT_VIEW_LIBRARY;
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            if (point_in(btn_rescan, x, y)) {
+                rescan();
+                toast("Библиотека обновлена");
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            if (point_in(header, x, y)) {
+                /* пустое место в шапке книгу не открывает */
+                return 0;
+            }
+            if (hit_last && point_in(last_rect, x, y)) {
+                open_book(g.last_book);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            if (point_in(recent_strip_rect, x, y)) {
+                int i;
+                int cw = 104, gap = 18, pad = 40;
+                for (i = 0; i < g.recent_count; ++i) {
+                    RECT cr;
+                    cr.left = pad + i * (cw + gap);
+                    cr.top = recent_strip_rect.top;
+                    cr.right = cr.left + cw;
+                    cr.bottom = recent_strip_rect.bottom;
+                    if (point_in(cr, x, y)) {
+                        open_book(g.recent[i]);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        return 0;
+                    }
+                }
+            }
+        } else if (g.view == PT_VIEW_READ) {
+            if (point_in(btn_back, x, y)) {
+                go_home();
+                return 0;
+            }
+            if (point_in(btn_prev, x, y)) {
+                turn_page(-1);
+                return 0;
+            }
+            if (point_in(btn_next, x, y)) {
+                turn_page(+1);
+                return 0;
+            }
+            /* tap left/right half of the page turns */
+            {
+                RECT r = reader_rect();
+                if (y > r.top && y < r.bottom) {
+                    if (x < (r.left + r.right) / 2) {
+                        turn_page(-1);
+                    } else {
+                        turn_page(+1);
+                    }
+                }
+            }
+        } else if (g.view == PT_VIEW_LIBRARY) {
+            int m;
+            if (point_in(lib_back, x, y)) {
+                go_home();
+                return 0;
+            }
+            for (m = 0; m < PT_LIB_VIEW_MODE_COUNT; ++m) {
+                if (point_in(lib_tabs[m], x, y)) {
+                    g_lib_mode = m;
+                    g_lib_scroll = 0;
+                    build_library_order(m);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+            }
+            for (m = 0; m < lib_row_count; ++m) {
+                if (point_in(lib_row_rects[m], x, y)) {
+                    open_book(lib_row_books[m]);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+            }
+        } else if (g.view == PT_VIEW_SETTINGS) {
+            if (point_in(set_font_minus, x, y)) {
+                change_font(-PT_FS_STEP);
+                return 0;
+            }
+            if (point_in(set_font_plus, x, y)) {
+                change_font(+PT_FS_STEP);
+                return 0;
+            }
+            if (point_in(set_folder, x, y)) {
+                pick_folder();
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            if (point_in(set_sync, x, y)) {
+                check_sync();
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            if (point_in(set_back, x, y)) {
+                go_home();
+                return 0;
+            }
+        }
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (wParam == VK_F5) {
+            rescan();
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
+        if (wParam == VK_ESCAPE && g.view != PT_VIEW_HOME) {
+            if (g.view == PT_VIEW_LIBRARY && g_lib_filter[0]) {
+                lib_filter_clear();
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            go_home();
+            return 0;
+        }
+        if (g.view == PT_VIEW_LIBRARY) {
+            switch (wParam) {
+            case VK_UP:
+                lib_scroll_by(-1);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            case VK_DOWN:
+                lib_scroll_by(+1);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            case VK_PRIOR:
+                lib_scroll_by(-g_lib_page_rows);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            case VK_NEXT:
+                lib_scroll_by(+g_lib_page_rows);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            case VK_HOME:
+                g_lib_scroll = 0;
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            case VK_END:
+                g_lib_scroll = g_lib_order_count > 0 ? g_lib_order_count - 1 : 0;
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            case VK_BACK:
+                lib_filter_backspace();
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            case VK_DELETE:
+                lib_filter_clear();
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            default:
+                break;
+            }
+        }
+        if (g.view == PT_VIEW_READ) {
+            int jump = g.settings.long_press_pages > 0 ? g.settings.long_press_pages : 10;
+            int held = (lParam & (1L << 30)) != 0;
+            int step = held ? jump : 1;
+            switch (wParam) {
+            case VK_RIGHT:
+            case VK_NEXT:
+            case VK_SPACE:
+            case VK_DOWN:
+                turn_page(+step);
+                return 0;
+            case VK_LEFT:
+            case VK_PRIOR:
+            case VK_UP:
+                turn_page(-step);
+                return 0;
+            case VK_HOME:
+                g.page = 0;
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            case VK_END:
+                g.page = g.page_count > 0 ? g.page_count - 1 : 0;
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            case VK_OEM_PLUS:
+            case VK_ADD:
+                change_font(+PT_FS_STEP);
+                return 0;
+            case VK_OEM_MINUS:
+            case VK_SUBTRACT:
+                change_font(-PT_FS_STEP);
+                return 0;
+            default:
+                break;
+            }
+        }
+        break;
+    case WM_MOUSEWHEEL:
+        if (g.view == PT_VIEW_LIBRARY) {
+            int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            lib_scroll_by(delta > 0 ? -1 : 1);
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
+        if (g.view == PT_VIEW_READ) {
+            int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            int ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (ctrl) {
+                change_font(delta > 0 ? +PT_FS_STEP : -PT_FS_STEP);
+            } else {
+                turn_page(delta > 0 ? -1 : +1);
+            }
+            return 0;
+        }
+        break;
+    case WM_CHAR:
+        if (g.view == PT_VIEW_LIBRARY) {
+            /* Backspace приходит и как KEYDOWN, и как CHAR(8) — обрабатываем один раз. */
+            if (wParam == 8 || wParam == 27) {
+                return 0;
+            }
+            if (wParam >= 32) {
+                lib_filter_append_wchar((wchar_t)wParam);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+        }
+        if (g.view == PT_VIEW_READ && wParam == ' ') {
+            turn_page(+1);
+            return 0;
+        }
+        break;
+    case WM_TIMER:
+        if (GetTickCount() > g.toast_until) {
+            g.toast[0] = 0;
+            KillTimer(hwnd, 1);
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    case WM_DESTROY:
+        if (g.view == PT_VIEW_READ) {
+            push_progress();
+        }
+        save_settings();
+        close_book();
+        cover_cache_clear();
+        PostQuitMessage(0);
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show) {
+    WNDCLASSW wc;
+    HWND hwnd;
+    MSG msg;
+    (void)prev;
+
+    /* Иначе на масштабе 125%/150% координаты клика разъезжаются с кнопками. */
+    SetProcessDPIAware();
+
+    INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&icc);
+    OleInitialize(NULL);
+
+    memset(&g, 0, sizeof(g));
+    g.last_book = -1;
+    g.cur_book = -1;
+
+    if (pt_settings_default_path(g.conf_path, sizeof(g.conf_path)) != 0) {
+        strncpy(g.conf_path, "ptreader.conf", sizeof(g.conf_path) - 1);
+    }
+    {
+        const char *slash = strrchr(g.conf_path, '\\');
+        if (!slash) {
+            slash = strrchr(g.conf_path, '/');
+        }
+        if (slash) {
+            size_t n = (size_t)(slash - g.conf_path);
+            if (n < sizeof(g.base_dir)) {
+                memcpy(g.base_dir, g.conf_path, n);
+                g.base_dir[n] = '\0';
+            }
+        }
+    }
+    pt_settings_defaults(&g.settings);
+    (void)pt_settings_load(&g.settings, g.conf_path);
+    strncpy(g.settings.device_name, "windows", sizeof(g.settings.device_name) - 1);
+    {
+        char root[PT_SET_PATH_MAX];
+        if (pt_settings_resolve(g.base_dir, g.settings.books_root, root, sizeof(root)) == 0) {
+            strncpy(g.settings.books_root, root, sizeof(g.settings.books_root) - 1);
+        }
+    }
+    {
+        wchar_t wroot[MAX_PATH];
+        char root[MAX_PATH];
+        if (GetEnvironmentVariableW(L"PTREADER_BOOKS", wroot, MAX_PATH) > 0) {
+            wide_to_utf8(wroot, root, MAX_PATH);
+            strncpy(g.settings.books_root, root, sizeof(g.settings.books_root) - 1);
+        }
+    }
+
+    make_fonts();
+    rescan();
+
+    /* headless diagnostics (used by the test suite) */
+    {
+        const wchar_t *sflag = wcsstr(cmd ? cmd : L"", L"--sync-check");
+        const wchar_t *rflag = wcsstr(cmd ? cmd : L"", L"--scan-report");
+        const wchar_t *uflag = wcsstr(cmd ? cmd : L"", L"--ui-report");
+        if (uflag) {
+            /* режим с отчётом о геометрии: приложение остаётся обычным, но
+             * после каждой отрисовки пишет координаты элементов */
+            const wchar_t *p = uflag + 11;
+            wchar_t wpath[MAX_PATH] = L"";
+            while (*p == L' ' || *p == L'\t') {
+                ++p;
+            }
+            if (*p == L'=') {
+                ++p;
+            }
+            while (*p == L' ' || *p == L'\t') {
+                ++p;
+            }
+            if (*p == L'"') {
+                ++p;
+                wcsncpy(wpath, p, MAX_PATH - 1);
+                {
+                    wchar_t *q = wcschr(wpath, L'"');
+                    if (q) {
+                        *q = L'\0';
+                    }
+                }
+            } else {
+                size_t k = 0;
+                while (p[k] && p[k] != L' ' && p[k] != L'\t' && k + 1 < MAX_PATH) {
+                    wpath[k] = p[k];
+                    k++;
+                }
+                wpath[k] = L'\0';
+            }
+            wide_to_utf8(wpath, g.ui_report, MAX_PATH);
+        }
+        if (sflag || rflag) {
+            const wchar_t *p = sflag ? sflag + 12 : rflag + 13;
+            wchar_t wpath[MAX_PATH] = L"";
+            char report[MAX_PATH] = "";
+            while (*p == L' ' || *p == L'\t') {
+                ++p;
+            }
+            if (*p == L'=') {
+                ++p;
+            }
+            while (*p == L' ' || *p == L'\t') {
+                ++p;
+            }
+            if (*p == L'"') {
+                ++p;
+                wcsncpy(wpath, p, MAX_PATH - 1);
+                {
+                    wchar_t *q = wcschr(wpath, L'"');
+                    if (q) {
+                        *q = L'\0';
+                    }
+                }
+            } else {
+                size_t k = 0;
+                while (p[k] && p[k] != L' ' && p[k] != L'\t' && k + 1 < MAX_PATH) {
+                    wpath[k] = p[k];
+                    k++;
+                }
+                wpath[k] = L'\0';
+            }
+            wide_to_utf8(wpath, report, MAX_PATH);
+            if (sflag) {
+                extern int pt_sync_health(const PtSettings *);
+                int rc = pt_sync_health(&g.settings);
+                FILE *rf = report[0] ? fopen(report, "wb") : NULL;
+                if (rf) {
+                    fprintf(rf, "url=%s\nresult=%d\n", g.settings.sync_url, rc);
+                    fclose(rf);
+                }
+                OleUninitialize();
+                return rc == 0 ? 0 : 2;
+            }
+            {
+                FILE *rf = report[0] ? fopen(report, "wb") : NULL;
+                if (rf) {
+                    int i;
+                    fprintf(rf, "root=%s\ncount=%d\nerror=%d\ndirs=%d\n", g.settings.books_root,
+                            g.lib.book_count, g.lib.last_error, g.lib.dirs_visited);
+                    for (i = 0; i < g.lib.book_count && i < 10; ++i) {
+                        const PtLibBook *b = &g.lib.books[i];
+                        char line[512] = "";
+                        int a;
+                        for (a = 0; a < b->author_count; ++a) {
+                            char one[PT_AUTHOR_MAX];
+                            if (a) {
+                                strncat(line, "; ", sizeof(line) - strlen(line) - 1);
+                            }
+                            if (pt_author_format(&b->authors[a], g.settings.author_display, one,
+                                                 sizeof(one)) > 0) {
+                                strncat(line, one, sizeof(line) - strlen(line) - 1);
+                            }
+                        }
+                        fprintf(rf, "book%d=%s|authors=%d|%s|series=%s|num=%d\n", i, b->title,
+                                b->author_count, line, b->series[0] ? b->series : "",
+                                b->series_num);
+                    }
+                    /* --layout-dump: печатает первые строки первой книги с
+                     * реальными границами, чтобы видеть, где рвётся текст. */
+                    {
+                        const wchar_t *dump = wcsstr(cmd ? cmd : L"", L"--layout-dump");
+                        if (dump && g.lib.book_count > 0) {
+                            char *text = NULL;
+                            size_t tlen = 0;
+                            if (pt_fb2_extract_text_file(g.lib.books[0].path, &text, &tlen) == 0) {
+                                size_t *lo = (size_t *)malloc(sizeof(size_t) * PT_MAX_LINES);
+                                int lc = pt_layout_lines(text, tlen, 900, NULL, NULL, lo,
+                                                         PT_MAX_LINES);
+                                int k;
+                                int blank = 0;
+                                fprintf(rf, "lines=%d\n", lc);
+                                for (k = 0; k < lc; ++k) {
+                                    size_t a = lo[k];
+                                    size_t b = lo[k + 1];
+                                    if (b > tlen) {
+                                        b = tlen;
+                                    }
+                                    while (a < b && (text[a] == ' ' || text[a] == '\\t')) {
+                                        a++;
+                                    }
+                                    while (b > a && (text[b - 1] == ' ' || text[b - 1] == '\\t')) {
+                                        b--;
+                                    }
+                                    if (b == a) {
+                                        blank++;
+                                    }
+                                }
+                                fprintf(rf, "blank_lines=%d\n", blank);
+                                free(lo);
+                                free(text);
+                            }
+                        }
+                    }
+                    fclose(rf);
+                }
+                OleUninitialize();
+                return g.lib.book_count > 0 ? 0 : 2;
+            }
+        }
+    }
+
+    WNDCLASSEXW wcx;
+    memset(&wcx, 0, sizeof(wcx));
+    wcx.cbSize = sizeof(wcx);
+    wcx.lpfnWndProc = WndProc;
+    wcx.hInstance = hi;
+    wcx.lpszClassName = L"PtReaderWin";
+    wcx.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wcx.hbrBackground = NULL;
+    wcx.hIcon = LoadIcon(NULL, IDI_APPLICATION);
+    RegisterClassExW(&wcx);
+
+    hwnd = CreateWindowExW(0, L"PtReaderWin", L"ptreader", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                           CW_USEDEFAULT, CW_USEDEFAULT, 1100, 800, NULL, NULL, hi, NULL);
+    g.hwnd = hwnd;
+    ShowWindow(hwnd, show);
+    UpdateWindow(hwnd);
+
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    OleUninitialize();
+    return (int)msg.wParam;
+}
