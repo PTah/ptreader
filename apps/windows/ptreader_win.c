@@ -2209,6 +2209,33 @@ static void sync_edits_read(void) {
     wide_to_utf8(w, g.settings.sync_token, (int)sizeof(g.settings.sync_token));
 }
 
+static int sync_edits_tab(int shift) {
+    HWND order[3];
+    HWND focus;
+    int i;
+    int cur = -1;
+    if (g.view != PT_VIEW_SETTINGS || !g_edit_url) {
+        return 0;
+    }
+    order[0] = g_edit_url;
+    order[1] = g_edit_user;
+    order[2] = g_edit_token;
+    focus = GetFocus();
+    for (i = 0; i < 3; ++i) {
+        if (order[i] == focus) {
+            cur = i;
+            break;
+        }
+    }
+    if (cur < 0) {
+        return 0;
+    }
+    cur = shift ? (cur + 2) % 3 : (cur + 1) % 3;
+    SetFocus(order[cur]);
+    SendMessageW(order[cur], EM_SETSEL, 0, -1);
+    return 1;
+}
+
 static void sync_edits_create(HWND hwnd) {
     DWORD style = WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL;
     if (g_edit_url) {
@@ -2901,6 +2928,11 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show) {
     }
 
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        /* Фокус в EDIT: Tab не всплывает в WndProc, пока его не перехватить здесь. */
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB &&
+            sync_edits_tab((GetKeyState(VK_SHIFT) & 0x8000) != 0)) {
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
