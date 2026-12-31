@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+  <description>
+    <title-info>
+      <genre>sf</genre>
+      <author>
+        <first-name>Михаил</first-name>
+        <middle-name>Петрович</middle-name>
+        <last-name>Атаманов</last-name>
+      </author>
+      <author>
+        <first-name>Атаманов</first-name>
+        <last-name>Михаил</last-name>
+      </author>
+      <book-title>Тестовая книга</book-title>
+      <lang>ru</lang>
+    </title-info>
+  </description>
+  <body>
+    <section><p>Текст.</p></section>
+  </body>
+</FictionBook>
