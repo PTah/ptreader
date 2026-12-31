@@ -34,7 +34,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 HERE = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("PTSYNC_DB") or HERE / "ptsync.sqlite3")
@@ -417,6 +417,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         if extra:
             for key, value in extra.items():
+                # HTTP-заголовки кодируются latin-1; кириллица в имени файла иначе рвёт ответ.
+                try:
+                    value.encode("latin-1")
+                except UnicodeEncodeError:
+                    value = quote(value, safe="")
                 self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
@@ -678,7 +683,7 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "Content-Disposition": disp,
                     "X-Document-Id": doc,
-                    "X-Filename": row["filename"],
+                    "X-Filename": quote(row["filename"], safe=""),
                 },
             )
             return

@@ -753,6 +753,21 @@ static void apply_remote_catalog(void) {
     }
 }
 
+#define WM_PT_LIB_DONE (WM_APP + 23)
+
+static int g_lib_busy;
+static int g_lib_busy_frame;
+static HANDLE g_lib_thread;
+
+typedef struct LibRefresh {
+    PtSettings settings;
+    PtLibrary lib;
+    PtRemoteBook *remote;
+    int remote_count;
+    int remote_ok;
+    char done_toast[160];
+} LibRefresh;
+
 static void rescan(void) {
     pt_library_init(&g.lib, g.settings.books_root);
     g.lib.author_display = g.settings.author_display;
@@ -767,6 +782,143 @@ static void rescan(void) {
     refresh_recent();
     g.last_book = find_by_docid(g.settings.last_book);
     cover_cache_clear();
+}
+
+static void apply_refresh_catalog(const LibRefresh *job) {
+    int i;
+    const char *best_id = NULL;
+    long long best_at = 0;
+    g.remote_count = 0;
+    if (!job || !job->remote_ok || !job->remote) {
+        return;
+    }
+    g.remote_count = job->remote_count;
+    memcpy(g.remote, job->remote, sizeof(PtRemoteBook) * (size_t)job->remote_count);
+    for (i = 0; i < g.remote_count; ++i) {
+        long long at = g.remote[i].opened_at > g.remote[i].updated_at ? g.remote[i].opened_at
+                                                                      : g.remote[i].updated_at;
+        if (at > best_at) {
+            best_at = at;
+            best_id = g.remote[i].document_id;
+        }
+    }
+    if (best_id && best_at > g.settings.last_book_at && find_by_docid(best_id) >= 0) {
+        strncpy(g.settings.last_book, best_id, sizeof(g.settings.last_book) - 1);
+        g.settings.last_book_at = best_at;
+        save_settings();
+    }
+}
+
+static DWORD WINAPI library_refresh_thread(LPVOID param) {
+    LibRefresh *job = (LibRefresh *)param;
+    int n = 0;
+    if (!job) {
+        return 1;
+    }
+    pt_library_init(&job->lib, job->settings.books_root);
+    job->lib.author_display = job->settings.author_display;
+    (void)pt_library_scan(&job->lib);
+    if (pt_sync_health(&job->settings) == 0 &&
+        pt_sync_library(&job->settings, job->settings.books_root) == 0) {
+        pt_library_init(&job->lib, job->settings.books_root);
+        job->lib.author_display = job->settings.author_display;
+        (void)pt_library_scan(&job->lib);
+    }
+    job->remote = (PtRemoteBook *)calloc(PT_SYNC_BOOKS_MAX, sizeof(PtRemoteBook));
+    if (job->remote && pt_sync_books(&job->settings, job->remote, PT_SYNC_BOOKS_MAX, &n) == 0) {
+        job->remote_ok = 1;
+        job->remote_count = n;
+    }
+    if (g.hwnd) {
+        PostMessageW(g.hwnd, WM_PT_LIB_DONE, 0, (LPARAM)job);
+    }
+    return 0;
+}
+
+static void start_library_refresh(const char *done_toast) {
+    LibRefresh *job;
+    if (g_lib_busy) {
+        return;
+    }
+    if (!g.hwnd) {
+        rescan();
+        return;
+    }
+    job = (LibRefresh *)calloc(1, sizeof(LibRefresh));
+    if (!job) {
+        rescan();
+        return;
+    }
+    job->settings = g.settings;
+    snprintf(job->done_toast, sizeof(job->done_toast), "%s",
+             done_toast && done_toast[0] ? done_toast : "Библиотека обновлена");
+    g_lib_busy = 1;
+    g_lib_busy_frame = 0;
+    SetCursor(LoadCursor(NULL, IDC_WAIT));
+    SetTimer(g.hwnd, 2, 180, NULL);
+    InvalidateRect(g.hwnd, NULL, FALSE);
+    UpdateWindow(g.hwnd);
+    g_lib_thread = CreateThread(NULL, 0, library_refresh_thread, job, 0, NULL);
+    if (!g_lib_thread) {
+        free(job);
+        g_lib_busy = 0;
+        KillTimer(g.hwnd, 2);
+        rescan();
+        InvalidateRect(g.hwnd, NULL, FALSE);
+    }
+}
+
+static void finish_library_refresh(LibRefresh *job) {
+    if (g_lib_thread) {
+        CloseHandle(g_lib_thread);
+        g_lib_thread = NULL;
+    }
+    if (job) {
+        g.lib = job->lib;
+        apply_refresh_catalog(job);
+        refresh_indices();
+        refresh_recent();
+        g.last_book = find_by_docid(g.settings.last_book);
+        cover_cache_clear();
+        if (g.view == PT_VIEW_LIBRARY) {
+            build_library_order(g_lib_mode);
+        }
+        toast(job->done_toast);
+        free(job->remote);
+        free(job);
+    }
+    g_lib_busy = 0;
+    if (g.hwnd) {
+        KillTimer(g.hwnd, 2);
+        SetCursor(LoadCursor(NULL, IDC_ARROW));
+        InvalidateRect(g.hwnd, NULL, FALSE);
+    }
+}
+
+static void paint_home_button(HDC dc, RECT *rc, const wchar_t *label) {
+    COLORREF fill = g_lib_busy ? RGB(34, 36, 40) : C_PANEL_HI;
+    COLORREF text = g_lib_busy ? C_TEXT_DIM : C_TEXT;
+    round_rect(dc, rc, 8, fill, C_LINE);
+    draw_text(dc, label, rc, g.font_small, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+static void paint_library_busy(HDC dc, RECT client) {
+    RECT bar;
+    wchar_t text[80];
+    int dots;
+    if (!g_lib_busy) {
+        return;
+    }
+    bar.left = 0;
+    bar.top = client.bottom - 36;
+    bar.right = client.right;
+    bar.bottom = client.bottom;
+    fill_rect(dc, &bar, C_PANEL);
+    dots = g_lib_busy_frame % 4;
+    _snwprintf(text, 80, L"Обновляю библиотеку%.*s", dots, L"...");
+    text[79] = L'\0';
+    bar.left = 24;
+    draw_text(dc, text, &bar, g.font_small, C_ACCENT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 }
 
 /* --- reading ----------------------------------------------------------- */
@@ -1194,15 +1346,9 @@ static void paint_home(HDC dc, RECT client) {
         draw_text(dc, label, &btn_app_update, g.font_small, C_TEXT,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
-    round_rect(dc, &btn_rescan, 8, C_PANEL_HI, C_LINE);
-    draw_text(dc, L"Обновить", &btn_rescan, g.font_small, C_TEXT,
-              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    round_rect(dc, &btn_library, 8, C_PANEL_HI, C_LINE);
-    draw_text(dc, L"Библиотека", &btn_library, g.font_small, C_TEXT,
-              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    round_rect(dc, &btn_settings, 8, C_PANEL_HI, C_LINE);
-    draw_text(dc, L"Настройки", &btn_settings, g.font_small, C_TEXT,
-              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    paint_home_button(dc, &btn_rescan, L"Обновить");
+    paint_home_button(dc, &btn_library, L"Библиотека");
+    paint_home_button(dc, &btn_settings, L"Настройки");
 
     rc.left = pad;
     rc.right = client.right - pad;
@@ -2074,6 +2220,7 @@ static void paint(HWND hwnd) {
         break;
     }
 
+    paint_library_busy(mem, rc);
     BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old);
     DeleteObject(back);
@@ -2126,8 +2273,8 @@ static void write_ui_report(const char *path) {
             (long)set_sync.right, (long)set_sync.bottom);
     fprintf(f, "settings.update=%ld,%ld,%ld,%ld\n", (long)set_upd_check.left, (long)set_upd_check.top,
             (long)set_upd_check.right, (long)set_upd_check.bottom);
-    fprintf(f, "view=%d\nmode=%d\nbooks=%d\nrows=%d\n", g.view, g_lib_mode, g_lib_order_count,
-            lib_row_count);
+    fprintf(f, "view=%d\nmode=%d\nbooks=%d\nrows=%d\nlib.busy=%d\n", g.view, g_lib_mode,
+            g_lib_order_count, lib_row_count, g_lib_busy);
     fclose(f);
 }
 
@@ -2152,9 +2299,8 @@ static void pick_folder(void) {
     wide_to_utf8(wpath, path, MAX_PATH);
     strncpy(g.settings.books_root, path, sizeof(g.settings.books_root) - 1);
     save_settings();
-    rescan();
     g.view = PT_VIEW_HOME;
-    toast("Папка обновлена");
+    start_library_refresh("Папка обновлена");
 }
 
 static void check_sync(void) {
@@ -2322,12 +2468,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 header.bottom = 80;
             }
             if (point_in(btn_settings, x, y)) {
+                if (g_lib_busy) {
+                    return 0;
+                }
                 g_sync_edits_ready = 0;
                 g.view = PT_VIEW_SETTINGS;
                 InvalidateRect(hwnd, NULL, TRUE);
                 return 0;
             }
             if (point_in(btn_library, x, y)) {
+                if (g_lib_busy) {
+                    return 0;
+                }
                 build_library_order(g_lib_mode);
                 g_lib_scroll = 0;
                 g.view = PT_VIEW_LIBRARY;
@@ -2335,9 +2487,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0;
             }
             if (point_in(btn_rescan, x, y)) {
-                rescan();
-                toast("Библиотека обновлена");
-                InvalidateRect(hwnd, NULL, FALSE);
+                if (!g_lib_busy) {
+                    start_library_refresh("Библиотека обновлена");
+                }
                 return 0;
             }
             if (g_upd.available && point_in(btn_app_update, x, y)) {
@@ -2436,9 +2588,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (point_in(set_sync_save, x, y)) {
                 sync_edits_read();
                 save_settings();
-                rescan();
-                toast("Настройки синхронизации сохранены");
-                InvalidateRect(hwnd, NULL, FALSE);
+                start_library_refresh("Настройки синхронизации сохранены");
                 return 0;
             }
             if (point_in(set_sync, x, y)) {
@@ -2466,8 +2616,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     case WM_KEYDOWN:
         if (wParam == VK_F5) {
-            rescan();
-            InvalidateRect(hwnd, NULL, FALSE);
+            start_library_refresh("Библиотека обновлена");
             return 0;
         }
         if (wParam == VK_ESCAPE && g.view != PT_VIEW_HOME) {
@@ -2590,11 +2739,27 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         break;
     case WM_TIMER:
+        if (wParam == 2) {
+            if (g_lib_busy) {
+                g_lib_busy_frame++;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
         if (GetTickCount() > g.toast_until) {
             g.toast[0] = 0;
             KillTimer(hwnd, 1);
             InvalidateRect(hwnd, NULL, FALSE);
         }
+        return 0;
+    case WM_SETCURSOR:
+        if (g_lib_busy) {
+            SetCursor(LoadCursor(NULL, IDC_WAIT));
+            return TRUE;
+        }
+        break;
+    case WM_PT_LIB_DONE:
+        finish_library_refresh((LibRefresh *)lParam);
         return 0;
     case WM_PT_UPD_CHECK: {
         PtUpdateInfo *info = (PtUpdateInfo *)lParam;

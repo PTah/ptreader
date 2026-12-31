@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT / "sync" / "server" / "ptsync_server.py"
@@ -114,6 +115,17 @@ def main() -> int:
         assert code == 200 and fav["favorite"] is True, fav
         code, blob = call("GET", f"/v1/books/{expected}", headers=auth)
         assert code == 200 and blob == data
+        cyr_name = quote("Каюта тест.fb2", safe="")
+        code, cyr = call(
+            "PUT",
+            "/v1/books",
+            data,
+            headers={**auth, "X-Filename": cyr_name, "Content-Type": "application/octet-stream"},
+            raw=True,
+        )
+        assert code == 201, cyr
+        code, cyr_blob = call("GET", f"/v1/books/{cyr['document_id']}", headers=auth)
+        assert code == 200 and cyr_blob == data, code
         packed = io.BytesIO()
         with zipfile.ZipFile(packed, "w") as archive:
             archive.writestr("sample.fb2", data)
@@ -189,6 +201,8 @@ def main() -> int:
         code, deleted = call("DELETE", f"/v1/books/{expected}", headers=auth)
         assert code == 200 and deleted["deleted"] is True, deleted
         code, deleted = call("DELETE", f"/v1/books/{zip_id}", headers=auth)
+        assert code == 200 and deleted["deleted"] is True, deleted
+        code, deleted = call("DELETE", f"/v1/books/{cyr['document_id']}", headers=auth)
         assert code == 200 and deleted["deleted"] is True, deleted
         _, listing = call("GET", "/v1/books", headers=auth)
         assert listing["books"] == [], listing
