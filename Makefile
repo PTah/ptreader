@@ -56,8 +56,17 @@ build:
 $(HOST_OUT): $(HOST_SRCS) | build
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $(HOST_SRCS) $(LDLIBS_NET)
 
+ifeq ($(OS),Windows_NT)
+WIN_RES := build/ptreader_res.o
+$(WIN_RES): apps/windows/ptreader.rc apps/windows/ptreader.ico | build
+	windres -I apps/windows --include-dir apps/windows -O coff apps/windows/ptreader.rc -o $@
+
+$(WIN_OUT): $(WIN_SRCS) $(WIN_RES) | build
+	$(CC) $(CFLAGS) -DUNICODE -D_UNICODE $(INCLUDES) -o $@ $(WIN_SRCS) $(WIN_RES) $(LDLIBS_WIN) -mwindows
+else
 $(WIN_OUT): $(WIN_SRCS) | build
 	$(CC) $(CFLAGS) -DUNICODE -D_UNICODE $(INCLUDES) -o $@ $(WIN_SRCS) $(LDLIBS_WIN) -mwindows
+endif
 
 $(PB_OUT): $(PB_SRCS) | build
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $(PB_SRCS) $(LDLIBS_NET)

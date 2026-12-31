@@ -4,12 +4,17 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>ptreader</title>
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" href="/icon-192.png" sizes="192x192">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/app.css">
   <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="theme-color" content="#0c4548">
 </head>
 <body>
   <div id="login" class="login-wrap">
     <form id="login-form" class="login-card">
+      <img class="brand-icon" src="/icon-192.png" width="72" height="72" alt="">
       <h1>ptreader</h1>
       <p class="muted">Домашняя библиотека и чтение</p>
       <label>Логин <input id="login-user" autocomplete="username" required></label>
@@ -21,6 +26,7 @@
 
   <div id="app" hidden>
     <aside class="rail">
+      <img class="rail-icon" src="/icon-192.png" width="40" height="40" alt="ptreader">
       <button type="button" class="rail-btn" data-go="/" title="Главная">⌂</button>
       <button type="button" class="rail-btn" data-go="/books" title="Книги">☰</button>
     </aside>

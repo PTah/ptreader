@@ -26,6 +26,10 @@
 #include <string.h>
 #include <time.h>
 #include "pt_author.h"
+
+#ifndef IDI_APPICON
+#define IDI_APPICON 101
+#endif
 #include "pt_book.h"
 #include "pt_cover.h"
 #include "pt_fb2_text.h"
@@ -2914,7 +2918,12 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show) {
     wcx.lpszClassName = L"PtReaderWin";
     wcx.hCursor = LoadCursor(NULL, IDC_ARROW);
     wcx.hbrBackground = NULL;
-    wcx.hIcon = LoadIcon(NULL, IDI_APPLICATION);
+    wcx.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(IDI_APPICON));
+    wcx.hIconSm = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
+                                    GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+    if (!wcx.hIcon) {
+        wcx.hIcon = LoadIcon(NULL, IDI_APPLICATION);
+    }
     RegisterClassExW(&wcx);
 
     hwnd = CreateWindowExW(0, L"PtReaderWin", L"ptreader", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,

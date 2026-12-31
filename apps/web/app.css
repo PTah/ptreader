@@ -27,6 +27,9 @@ a { color: var(--accent); text-decoration: none; }
   gap: 12px;
   box-shadow: var(--shadow);
 }
+.brand-icon, .rail-icon { display: block; border-radius: 16px; }
+.login-card .brand-icon { justify-self: center; }
+.rail-icon { border-radius: 12px; margin-bottom: 4px; }
 .login-card h1 { margin: 0; }
 .login-card label { display: grid; gap: 4px; }
 .login-card input { padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; }

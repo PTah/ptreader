@@ -75,8 +75,18 @@ function Build-One {
         $defList = ($defs -join ' ')
         $libList = ($Libs | ForEach-Object { $_ }) -join ' '
         $sub = if ($WindowsSubsystem) { '/SUBSYSTEM:WINDOWS' } else { '/SUBSYSTEM:CONSOLE' }
+        $resArg = ''
+        if ($WindowsSubsystem) {
+            $rcFile = Join-Path $Root 'apps\windows\ptreader.rc'
+            $resFile = Join-Path $Root 'build\ptreader.res'
+            $rcCmd = "`"$($cc.Path)`" >nul && cd /d `"$(Join-Path $Root 'apps\windows')`" && rc /nologo /fo `"$resFile`" ptreader.rc"
+            $rcOut = cmd /c $rcCmd 2>&1
+            $rcOut | ForEach-Object { Write-Host $_ }
+            if ($LASTEXITCODE -ne 0) { throw "MSVC resource build failed: $OutName" }
+            $resArg = "`"$resFile`""
+        }
         # /MT = static CRT: no vcruntime/msvcp DLLs on target PCs
-        $cmd = "`"$($cc.Path)`" >nul && cl /nologo /W3 /O2 /utf-8 /MT $defList /I`"$inc`" /Fe`"$out`" $srcList /link /nologo $sub $libList"
+        $cmd = "`"$($cc.Path)`" >nul && cl /nologo /W3 /O2 /utf-8 /MT $defList /I`"$inc`" /Fe`"$out`" $srcList $resArg /link /nologo $sub $libList"
         $clOut = cmd /c $cmd 2>&1
         $clOut | ForEach-Object { Write-Host $_ }
         if ($LASTEXITCODE -ne 0) { throw "MSVC build failed: $OutName" }
@@ -101,6 +111,14 @@ function Build-One {
             $args += @('-mwindows', '-luser32', '-lgdi32', '-lcomctl32', '-lws2_32')
         } else {
             $args += @('-lws2_32')
+        }
+        if ($WindowsSubsystem) {
+            $windres = Get-Command windres -ErrorAction SilentlyContinue
+            if (-not $windres) { throw 'windres not found; needed to embed the Windows icon' }
+            $resObj = Join-Path $Root 'build\ptreader_res.o'
+            & $windres.Source @('-I', (Join-Path $Root 'apps\windows'), (Join-Path $Root 'apps\windows\ptreader.rc'), '-O', 'coff', '-o', $resObj)
+            if ($LASTEXITCODE -ne 0) { throw "windres failed: $OutName" }
+            $args += $resObj
         }
         & $cc.Path @args
         if ($LASTEXITCODE -ne 0) { throw "gcc build failed: $OutName" }

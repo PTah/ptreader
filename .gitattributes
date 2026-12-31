@@ -5,3 +5,6 @@
 *.cpp text eol=lf
 *.hpp text eol=lf
 *.md text eol=lf
+*.rc text eol=lf
+*.png binary
+*.ico binary
