@@ -390,7 +390,7 @@ static void open_cursor(void) {
     free(g.text);
     g.text = NULL;
     if (pt_fb2_extract_text_file(b->path, &text, &tlen) != 0) {
-        Message(ICON_ERROR, "Ошибка", "Не удалось открыть FB2", 3000);
+        Message(ICON_ERROR, "Ошибка", "Не удалось открыть книгу", 3000);
         return;
     }
     g.text = text;
@@ -544,6 +544,11 @@ static int main_handler(int type, int par1, int par2) {
         pt_library_init(&g.lib, g.settings.books_root);
         g.lib.author_display = g.settings.author_display;
         (void)pt_library_scan(&g.lib);
+        if (pt_sync_health(&g.settings) == 0 && pt_sync_library(&g.settings, g.settings.books_root) == 0) {
+            pt_library_init(&g.lib, g.settings.books_root);
+            g.lib.author_display = g.settings.author_display;
+            (void)pt_library_scan(&g.lib);
+        }
         g.search[0] = '\0';
         rebuild_library_indices();
         g.cursor = 0;

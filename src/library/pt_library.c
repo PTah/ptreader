@@ -1,7 +1,9 @@
 #include "pt_library.h"
 
+#include "pt_book.h"
 #include "pt_docid.h"
 #include "pt_fb2_meta.h"
+#include "pt_fs.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -83,44 +85,20 @@ static int ends_with_ci(const char *name, const char *suf) {
     return 1;
 }
 
-static int add_fb2(PtLibrary *lib, const char *path) {
-    FILE *f;
-    char *buf;
-    long sz;
+static int add_book(PtLibrary *lib, const char *path) {
     PtFb2Meta meta;
     PtLibBook *b;
-    struct stat st;
+    long long size = 0, mtime = 0;
 
     if (lib->book_count >= PT_LIB_BOOKS_MAX) {
         return -1;
     }
-    f = fopen(path, "rb");
-    if (!f) {
+    if (pt_file_stat(path, &size, &mtime) != 0 || size <= 0 || size > 128LL * 1024 * 1024) {
         return -1;
     }
-    fseek(f, 0, SEEK_END);
-    sz = ftell(f);
-    rewind(f);
-    if (sz <= 0 || sz > 50 * 1024 * 1024) {
-        fclose(f);
-        return -1;
-    }
-    buf = (char *)malloc((size_t)sz + 1);
-    if (!buf) {
-        fclose(f);
-        return -1;
-    }
-    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
-        free(buf);
-        fclose(f);
-        return -1;
-    }
-    buf[sz] = '\0';
-    fclose(f);
 
     memset(&meta, 0, sizeof(meta));
-    pt_fb2_meta_parse(buf, (size_t)sz, &meta);
-    free(buf);
+    (void)pt_book_read_meta(path, &meta);
 
     b = &lib->books[lib->book_count];
     memset(b, 0, sizeof(*b));
@@ -140,10 +118,8 @@ static int add_fb2(PtLibrary *lib, const char *path) {
         b->series_num = meta.series_number > 0 ? meta.series_number : 0;
     }
     pt_docid_from_file(path, b->doc_id, sizeof(b->doc_id));
-    if (stat(path, &st) == 0) {
-        b->size = (long long)st.st_size;
-        b->mtime = (long long)st.st_mtime;
-    }
+    b->size = size;
+    b->mtime = mtime;
     lib->book_count++;
     return 0;
 }
@@ -180,8 +156,8 @@ static void scan_dir(PtLibrary *lib, const char *dir, int depth) {
         snprintf(full, sizeof(full), "%s\\%s", dir, name);
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             scan_dir(lib, full, depth + 1);
-        } else if (ends_with_ci(name, ".fb2")) {
-            add_fb2(lib, full);
+        } else if (pt_book_supported(name)) {
+            add_book(lib, full);
         }
     } while (FindNextFileW(h, &fd));
     FindClose(h);
@@ -210,8 +186,8 @@ static void scan_dir(PtLibrary *lib, const char *dir, int depth) {
         }
         if (S_ISDIR(st.st_mode)) {
             scan_dir(lib, full, depth + 1);
-        } else if (ends_with_ci(e->d_name, ".fb2")) {
-            add_fb2(lib, full);
+        } else if (pt_book_supported(e->d_name)) {
+            add_book(lib, full);
         }
     }
     closedir(d);
@@ -248,7 +224,7 @@ int pt_library_save_cache(const PtLibrary *lib, const char *cache_path) {
     if (!lib || !cache_path) {
         return -1;
     }
-    f = fopen(cache_path, "wb");
+    f = pt_fopen(cache_path, "wb");
     if (!f) {
         return -1;
     }

@@ -18,6 +18,7 @@ typedef struct PtProgress {
     char device_id[PT_PROGRESS_DEV_MAX];
     double percentage; /* 0.0 .. 1.0 */
     long long updated_at; /* unix seconds */
+    int finished; /* 1 — книга отмечена прочитанной */
 } PtProgress;
 
 /* LWW: returns 1 if remote should replace local, 0 if keep local, -1 if equal/undecided. */

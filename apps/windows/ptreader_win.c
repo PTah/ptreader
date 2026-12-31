@@ -26,13 +26,17 @@
 #include <string.h>
 #include <time.h>
 #include "pt_author.h"
+#include "pt_book.h"
 #include "pt_cover.h"
 #include "pt_fb2_text.h"
+#include "pt_fs.h"
 #include "pt_layout.h"
 #include "pt_library.h"
 #include "pt_progress.h"
 #include "pt_settings.h"
 #include "pt_sync_client.h"
+#include "pt_update.h"
+#include "pt_version.h"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "user32.lib")
@@ -102,6 +106,9 @@ typedef struct {
     int scroll_home;
     double last_progress; /* кэш % для карточки; не тянуть sync в WM_PAINT */
     char last_progress_doc[PT_PROGRESS_ID_MAX];
+    int book_finished;
+    PtRemoteBook remote[PT_SYNC_BOOKS_MAX];
+    int remote_count;
 
     HFONT font_ui;
     HFONT font_small;
@@ -260,7 +267,7 @@ static HBITMAP cover_for(const PtLibBook *b, int max_w, int max_h, int *w, int *
             return g_covers[i].bmp;
         }
     }
-    if (pt_fb2_cover_file(b->path, &data, &dlen) == 0) {
+    if (pt_book_cover(b->path, &data, &dlen) == 0) {
         bmp = bitmap_from_bytes(data, dlen, max_w, max_h, w, h);
         free(data);
     }
@@ -312,6 +319,9 @@ static void save_settings(void) {
 static void toast(const char *msg) {
     snprintf(g.toast, sizeof(g.toast), "%s", msg ? msg : "");
     g.toast_until = GetTickCount() + 4000;
+    if (g.hwnd) {
+        SetTimer(g.hwnd, 1, 400, NULL);
+    }
 }
 
 static int measure_ctx_ok;
@@ -693,10 +703,62 @@ static int find_by_docid(const char *docid) {
     return -1;
 }
 
+static const PtRemoteBook *remote_of(const char *doc_id) {
+    int i;
+    if (!doc_id || !doc_id[0]) {
+        return NULL;
+    }
+    for (i = 0; i < g.remote_count; ++i) {
+        if (strcmp(g.remote[i].document_id, doc_id) == 0) {
+            return &g.remote[i];
+        }
+    }
+    return NULL;
+}
+
+static double progress_of(const char *doc_id) {
+    const PtRemoteBook *r = remote_of(doc_id);
+    if (g.last_progress_doc[0] && doc_id && strcmp(g.last_progress_doc, doc_id) == 0) {
+        return g.last_progress;
+    }
+    return r ? r->percentage : 0.0;
+}
+
+static void apply_remote_catalog(void) {
+    int n = 0;
+    int i;
+    const char *best_id = NULL;
+    long long best_at = 0;
+    g.remote_count = 0;
+    if (pt_sync_books(&g.settings, g.remote, PT_SYNC_BOOKS_MAX, &n) != 0) {
+        return;
+    }
+    g.remote_count = n;
+    for (i = 0; i < n; ++i) {
+        long long at = g.remote[i].opened_at > g.remote[i].updated_at ? g.remote[i].opened_at
+                                                                      : g.remote[i].updated_at;
+        if (at > best_at) {
+            best_at = at;
+            best_id = g.remote[i].document_id;
+        }
+    }
+    if (best_id && best_at > g.settings.last_book_at && find_by_docid(best_id) >= 0) {
+        strncpy(g.settings.last_book, best_id, sizeof(g.settings.last_book) - 1);
+        g.settings.last_book_at = best_at;
+        save_settings();
+    }
+}
+
 static void rescan(void) {
     pt_library_init(&g.lib, g.settings.books_root);
     g.lib.author_display = g.settings.author_display;
     (void)pt_library_scan(&g.lib);
+    if (pt_sync_health(&g.settings) == 0 && pt_sync_library(&g.settings, g.settings.books_root) == 0) {
+        pt_library_init(&g.lib, g.settings.books_root);
+        g.lib.author_display = g.settings.author_display;
+        (void)pt_library_scan(&g.lib);
+    }
+    apply_remote_catalog();
     refresh_indices();
     refresh_recent();
     g.last_book = find_by_docid(g.settings.last_book);
@@ -838,7 +900,7 @@ static void open_book(int idx) {
     }
     b = &g.lib.books[idx];
     close_book();
-    if (pt_fb2_extract_text_file(b->path, &text, &tlen) != 0 || !text) {
+    if (pt_book_extract_text(b->path, &text, &tlen) != 0 || !text) {
         toast("Не удалось открыть книгу");
         return;
     }
@@ -849,25 +911,47 @@ static void open_book(int idx) {
     g.page_count = 1;
 
     strncpy(g.settings.last_book, b->doc_id, sizeof(g.settings.last_book) - 1);
+    g.settings.last_book_at = (long long)time(NULL);
     g.last_book = idx; /* карточка «последняя открытая» на главном */
     save_settings();
 
     layout_text();
 
-    memset(&remote, 0, sizeof(remote));
-    if (pt_sync_pull(&g.settings, b->doc_id, &remote) == 0 && remote.percentage > 0.0) {
-        int page = (int)(remote.percentage *
-                             (double)(g.page_count > 1 ? g.page_count - 1 : 0) + 0.5);
-        if (page > 0 && page < g.page_count) {
+    {
+        double pct = progress_of(b->doc_id);
+        if (pct > 0.0 && g.page_count > 1) {
+            int page = (int)(pct * (double)(g.page_count - 1) + 0.5);
+            if (page < 0) {
+                page = 0;
+            }
+            if (page >= g.page_count) {
+                page = g.page_count - 1;
+            }
             g.page = page;
+        }
+        g.last_progress = pct;
+        strncpy(g.last_progress_doc, b->doc_id, sizeof(g.last_progress_doc) - 1);
+        g.book_finished = pct >= 0.99;
+    }
+
+    memset(&remote, 0, sizeof(remote));
+    if (pt_sync_pull(&g.settings, b->doc_id, &remote) == 0) {
+        if (remote.percentage > 0.0) {
+            int page = (int)(remote.percentage *
+                                 (double)(g.page_count > 1 ? g.page_count - 1 : 0) + 0.5);
+            if (page > 0 && page < g.page_count) {
+                g.page = page;
+            }
         }
         g.last_progress = remote.percentage;
         strncpy(g.last_progress_doc, b->doc_id, sizeof(g.last_progress_doc) - 1);
-    } else {
-        g.last_progress = 0.0;
-        strncpy(g.last_progress_doc, b->doc_id, sizeof(g.last_progress_doc) - 1);
+        g.book_finished = remote.finished || remote.percentage >= 0.99;
     }
     g.view = PT_VIEW_READ;
+    if (g.page_count > 0 && g.page >= g.page_count - 1) {
+        g.book_finished = 1;
+        push_progress();
+    }
 }
 
 static void push_progress(void) {
@@ -882,7 +966,12 @@ static void push_progress(void) {
     snprintf(prog.progress, sizeof(prog.progress), "page:%d", g.page);
     strncpy(prog.device, g.settings.device_name, sizeof(prog.device) - 1);
     strncpy(prog.device_id, "win32", sizeof(prog.device_id) - 1);
-    prog.percentage = (g.page_count > 1) ? (double)g.page / (double)(g.page_count - 1) : 0.0;
+    prog.percentage = (g.page_count > 1) ? (double)g.page / (double)(g.page_count - 1) : (g.text ? 1.0 : 0.0);
+    if (g.page_count > 0 && g.page >= g.page_count - 1) {
+        g.book_finished = 1;
+        prog.percentage = 1.0;
+    }
+    prog.finished = g.book_finished;
     prog.updated_at = (long long)time(NULL);
     g.last_progress = prog.percentage;
     strncpy(g.last_progress_doc, b->doc_id, sizeof(g.last_progress_doc) - 1);
@@ -895,6 +984,21 @@ static void turn_page(int delta) {
         return;
     }
     g.page = next;
+    if (g.page >= g.page_count - 1) {
+        g.book_finished = 1;
+        push_progress();
+    }
+    InvalidateRect(g.hwnd, NULL, FALSE);
+}
+
+static void mark_finished(void) {
+    if (!g.text || g.page_count < 1) {
+        return;
+    }
+    g.page = g.page_count - 1;
+    g.book_finished = 1;
+    push_progress();
+    toast("Книга отмечена прочитанной");
     InvalidateRect(g.hwnd, NULL, FALSE);
 }
 
@@ -925,7 +1029,105 @@ static RECT last_rect;
 static RECT btn_settings;
 static RECT btn_library;
 static RECT btn_rescan;
+static RECT btn_app_update;
 static RECT recent_strip_rect;
+static PtUpdateInfo g_upd;
+static int g_upd_busy;
+static char g_upd_seen[PT_UPDATE_VER_MAX];
+
+#define WM_PT_UPD_CHECK (WM_APP + 21)
+#define WM_PT_UPD_INSTALL (WM_APP + 22)
+
+static DWORD WINAPI update_check_thread(LPVOID param) {
+    int quiet = (int)(INT_PTR)param;
+    PtUpdateInfo *info = (PtUpdateInfo *)calloc(1, sizeof(PtUpdateInfo));
+    if (!info) {
+        PostMessageW(g.hwnd, WM_PT_UPD_CHECK, (WPARAM)quiet, 0);
+        return 0;
+    }
+    (void)pt_update_check(info);
+    if (!g.hwnd || !PostMessageW(g.hwnd, WM_PT_UPD_CHECK, (WPARAM)quiet, (LPARAM)info)) {
+        free(info);
+    }
+    return 0;
+}
+
+static DWORD WINAPI update_install_thread(LPVOID param) {
+    PtUpdateInfo *info = (PtUpdateInfo *)param;
+    char err[PT_UPDATE_ERR_MAX];
+    int rc;
+    err[0] = '\0';
+    rc = pt_update_install(info, err, sizeof(err));
+    free(info);
+    if (rc == 0) {
+        PostMessageW(g.hwnd, WM_PT_UPD_INSTALL, 1, 0);
+    } else {
+        char *copy = (char *)malloc(PT_UPDATE_ERR_MAX);
+        if (copy) {
+            strncpy(copy, err[0] ? err : "не удалось установить обновление", PT_UPDATE_ERR_MAX - 1);
+            copy[PT_UPDATE_ERR_MAX - 1] = '\0';
+        }
+        if (!PostMessageW(g.hwnd, WM_PT_UPD_INSTALL, 0, (LPARAM)copy)) {
+            free(copy);
+        }
+    }
+    return 0;
+}
+
+static void start_update_check(int quiet) {
+    HANDLE th;
+    if (g_upd_busy || !g.hwnd) {
+        return;
+    }
+    g_upd_busy = 1;
+    th = CreateThread(NULL, 0, update_check_thread, (LPVOID)(INT_PTR)quiet, 0, NULL);
+    if (!th) {
+        g_upd_busy = 0;
+        return;
+    }
+    CloseHandle(th);
+}
+
+static void start_update_install(void) {
+    HANDLE th;
+    PtUpdateInfo *copy;
+    if (g_upd_busy || !g_upd.available) {
+        return;
+    }
+    copy = (PtUpdateInfo *)malloc(sizeof(PtUpdateInfo));
+    if (!copy) {
+        toast("Не удалось начать обновление");
+        return;
+    }
+    *copy = g_upd;
+    g_upd_busy = 1;
+    toast("Скачиваю обновление…");
+    if (g.hwnd) {
+        InvalidateRect(g.hwnd, NULL, FALSE);
+    }
+    th = CreateThread(NULL, 0, update_install_thread, copy, 0, NULL);
+    if (!th) {
+        free(copy);
+        g_upd_busy = 0;
+        toast("Не удалось начать обновление");
+        return;
+    }
+    CloseHandle(th);
+}
+
+static void offer_update_install(void) {
+    wchar_t msg[512];
+    wchar_t latest[64];
+    if (!g_upd.available) {
+        return;
+    }
+    utf8_to_wide(g_upd.latest, latest, 64);
+    _snwprintf(msg, 512, L"Доступна версия %s. Установить сейчас и перезапустить программу?", latest);
+    msg[511] = L'\0';
+    if (MessageBoxW(g.hwnd, msg, L"ptreader", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+        start_update_install();
+    }
+}
 
 static void paint_home(HDC dc, RECT client) {
     int pad = 40;
@@ -968,6 +1170,25 @@ static void paint_home(HDC dc, RECT client) {
         btn_rescan.left = x - bw_rescan;
         btn_rescan.top = y;
         btn_rescan.bottom = y + 40;
+        x = btn_rescan.left - gap;
+        btn_app_update.left = btn_app_update.top = btn_app_update.right = btn_app_update.bottom = 0;
+        if (g_upd.available) {
+            int bw_upd = 150;
+            btn_app_update.right = x;
+            btn_app_update.left = x - bw_upd;
+            btn_app_update.top = y;
+            btn_app_update.bottom = y + 40;
+        }
+    }
+    if (g_upd.available) {
+        wchar_t label[80];
+        wchar_t latest[32];
+        utf8_to_wide(g_upd.latest, latest, 32);
+        _snwprintf(label, 80, L"Версия %s", latest);
+        label[79] = L'\0';
+        round_rect(dc, &btn_app_update, 8, C_ACCENT_DIM, C_ACCENT);
+        draw_text(dc, label, &btn_app_update, g.font_small, C_TEXT,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
     round_rect(dc, &btn_rescan, 8, C_PANEL_HI, C_LINE);
     draw_text(dc, L"Обновить", &btn_rescan, g.font_small, C_TEXT,
@@ -983,7 +1204,12 @@ static void paint_home(HDC dc, RECT client) {
     rc.right = client.right - pad;
     rc.top = y + 26;
     rc.bottom = rc.top + 20;
-    draw_text(dc, L"Чтение без лишнего", &rc, g.font_small, C_ACCENT_DIM, DT_LEFT | DT_SINGLELINE);
+    {
+        char sub[80];
+        snprintf(sub, sizeof(sub), "Версия %s", PT_VERSION);
+        utf8_to_wide(sub, w, 1024);
+        draw_text(dc, w, &rc, g.font_small, C_ACCENT_DIM, DT_LEFT | DT_SINGLELINE);
+    }
     y += 68;
 
     hit_last = 0;
@@ -1054,10 +1280,7 @@ static void paint_home(HDC dc, RECT client) {
                 double pct = 0.0;
                 /* Нельзя звать sync из WM_PAINT: при недоступном сервере UI
                  * зависает на sync_timeout_ms и клики по «Настройки» «мёртвые». */
-                if (g.last_progress_doc[0] &&
-                    strcmp(g.last_progress_doc, b->doc_id) == 0) {
-                    pct = g.last_progress;
-                }
+                pct = progress_of(b->doc_id);
                 if (pct < 0.0) {
                     pct = 0.0;
                 }
@@ -1068,7 +1291,8 @@ static void paint_home(HDC dc, RECT client) {
                 if (fill.right > fill.left) {
                     fill_rect(dc, &fill, C_ACCENT);
                 }
-                snprintf(line, sizeof(line), "FB2   %.0f%%", pct * 100.0);
+                snprintf(line, sizeof(line), "%s   %.0f%%", pt_book_format_label(b->path),
+                         pct * 100.0);
                 utf8_to_wide(line, w, 1024);
                 tr.top = tr.bottom + 10;
                 tr.bottom = tr.top + 20;
@@ -1164,13 +1388,13 @@ static void paint_home(HDC dc, RECT client) {
 static RECT btn_back;
 static RECT btn_prev;
 static RECT btn_next;
+static RECT btn_done;
 
 static void paint_reader(HDC dc, RECT client) {
     RECT r = reader_rect();
     int i;
     int y;
     int line_h;
-    int lines_per_page;
     wchar_t w[2048];
     char st[200];
     const PtLibBook *b = (g.cur_book >= 0 && g.cur_book < g.lib.book_count)
@@ -1203,7 +1427,7 @@ static void paint_reader(HDC dc, RECT client) {
             utf8_to_wide(title, w, 2048);
             tr.left = 132;
             tr.top = 8;
-            tr.right = client.right - 260;
+            tr.right = client.right - 400;
             tr.bottom = 34;
             draw_text(dc, w, &tr, g.font_ui, C_TEXT, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
             {
@@ -1217,6 +1441,10 @@ static void paint_reader(HDC dc, RECT client) {
             }
         }
 
+        btn_done.left = client.right - 372;
+        btn_done.top = 12;
+        btn_done.right = client.right - 248;
+        btn_done.bottom = 44;
         btn_prev.left = client.right - 236;
         btn_prev.top = 12;
         btn_prev.right = client.right - 140;
@@ -1225,8 +1453,11 @@ static void paint_reader(HDC dc, RECT client) {
         btn_next.top = 12;
         btn_next.right = client.right - 16;
         btn_next.bottom = 44;
+        round_rect(dc, &btn_done, 8, C_PANEL_HI, C_LINE);
         round_rect(dc, &btn_prev, 8, C_PANEL_HI, C_LINE);
         round_rect(dc, &btn_next, 8, C_PANEL_HI, C_LINE);
+        draw_text(dc, g.book_finished ? L"Прочитана" : L"Прочитанная", &btn_done, g.font_small, C_TEXT,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         draw_text(dc, L"◀ Назад", &btn_prev, g.font_small, C_TEXT,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         draw_text(dc, L"Далее ▶", &btn_next, g.font_small, C_TEXT,
@@ -1437,7 +1668,7 @@ static void paint_library(HDC dc, RECT client) {
     /* список */
     lib_rows_top = y;
     {
-        int row_h = 58;
+        int row_h = 74;
         int visible_bottom = client.bottom - 24;
         int idx = 0;
         const char *prev_group = "";
@@ -1540,6 +1771,17 @@ static void paint_library(HDC dc, RECT client) {
                     tr.bottom = tr.top + 20;
                     draw_text(dc, w, &tr, g.font_small, C_TEXT_DIM,
                               DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+                    {
+                        char pctline[64];
+                        snprintf(pctline, sizeof(pctline), "%s  %.0f%%",
+                                 pt_book_format_label(b->path), progress_of(b->doc_id) * 100.0);
+                        utf8_to_wide(pctline, w, 512);
+                        tr.top = tr.bottom + 2;
+                        tr.bottom = tr.top + 18;
+                        draw_text(dc, w, &tr, g.font_small, C_ACCENT,
+                                  DT_LEFT | DT_SINGLELINE);
+                    }
                 }
 
                 lib_row_rects[lib_row_count] = row;
@@ -1578,7 +1820,15 @@ static RECT set_font_minus;
 static RECT set_font_plus;
 static RECT set_folder;
 static RECT set_sync;
+static RECT set_sync_save;
+static RECT set_upd_check;
+static RECT set_upd_install;
 static RECT set_back;
+static HWND g_edit_url;
+static HWND g_edit_user;
+static HWND g_edit_token;
+static HBRUSH g_edit_brush;
+static int g_sync_edits_ready;
 
 static void paint_settings(HDC dc, RECT client) {
     RECT rc;
@@ -1667,40 +1917,108 @@ static void paint_settings(HDC dc, RECT client) {
     /* sync */
     {
         RECT row;
+        int field_w;
+        int fy;
         row.left = pad;
         row.top = y;
         row.right = client.right - pad;
-        row.bottom = y + 96;
+        row.bottom = y + 248;
         round_rect(dc, &row, 12, C_PANEL, C_LINE);
         rc = row;
         rc.left += 20;
         rc.top += 10;
-        rc.right = row.right - 180;
+        rc.right = row.right - 20;
         rc.bottom = rc.top + 22;
         draw_text(dc, L"Синхронизация", &rc, g.font_ui, C_TEXT, DT_LEFT | DT_SINGLELINE);
 
-        snprintf(line, sizeof(line), "%s", g.settings.sync_url[0] ? g.settings.sync_url : "не задана");
-        utf8_to_wide(line, w, 1024);
-        rc.top = rc.bottom + 2;
-        rc.bottom = rc.top + 20;
-        draw_text(dc, w, &rc, g.font_small, C_TEXT_DIM,
-                  DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        field_w = row.right - row.left - 40;
+        fy = row.top + 40;
+        rc.top = fy;
+        rc.bottom = fy + 18;
+        draw_text(dc, L"Адрес сервера", &rc, g.font_small, C_TEXT_DIM, DT_LEFT | DT_SINGLELINE);
+        if (g_edit_url) {
+            MoveWindow(g_edit_url, row.left + 20, fy + 20, field_w, 26, TRUE);
+        }
+        fy += 52;
+        rc.top = fy;
+        rc.bottom = fy + 18;
+        draw_text(dc, L"Пользователь", &rc, g.font_small, C_TEXT_DIM, DT_LEFT | DT_SINGLELINE);
+        if (g_edit_user) {
+            MoveWindow(g_edit_user, row.left + 20, fy + 20, field_w, 26, TRUE);
+        }
+        fy += 52;
+        rc.top = fy;
+        rc.bottom = fy + 18;
+        draw_text(dc, L"Токен устройства", &rc, g.font_small, C_TEXT_DIM, DT_LEFT | DT_SINGLELINE);
+        if (g_edit_token) {
+            MoveWindow(g_edit_token, row.left + 20, fy + 20, field_w, 26, TRUE);
+        }
 
-        snprintf(line, sizeof(line), "пользователь: %s   токен: %s",
-                 g.settings.sync_user[0] ? g.settings.sync_user : "—",
-                 g.settings.sync_token[0] ? "задан" : "—");
-        utf8_to_wide(line, w, 1024);
-        rc.top = rc.bottom + 2;
-        rc.bottom = rc.top + 20;
-        draw_text(dc, w, &rc, g.font_small, C_TEXT_DIM, DT_LEFT | DT_SINGLELINE);
-
-        set_sync.left = row.right - 160;
-        set_sync.top = row.top + 30;
-        set_sync.right = row.right - 20;
-        set_sync.bottom = row.bottom - 30;
+        set_sync_save.left = row.left + 20;
+        set_sync_save.top = row.bottom - 44;
+        set_sync_save.right = set_sync_save.left + 140;
+        set_sync_save.bottom = set_sync_save.top + 30;
+        set_sync.left = set_sync_save.right + 12;
+        set_sync.top = set_sync_save.top;
+        set_sync.right = set_sync.left + 140;
+        set_sync.bottom = set_sync_save.bottom;
+        round_rect(dc, &set_sync_save, 8, C_ACCENT_DIM, C_ACCENT);
+        draw_text(dc, L"Сохранить", &set_sync_save, g.font_small, C_TEXT,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         round_rect(dc, &set_sync, 8, C_PANEL_HI, C_LINE);
         draw_text(dc, L"Проверить", &set_sync, g.font_small, C_TEXT,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        y = row.bottom + 14;
+    }
+
+    /* updates */
+    {
+        RECT row;
+        row.left = pad;
+        row.top = y;
+        row.right = client.right - pad;
+        row.bottom = y + 76;
+        round_rect(dc, &row, 12, C_PANEL, C_LINE);
+        rc = row;
+        rc.left += 20;
+        rc.top += 10;
+        rc.right = row.right - 20;
+        rc.bottom = rc.top + 22;
+        draw_text(dc, L"Обновления", &rc, g.font_ui, C_TEXT, DT_LEFT | DT_SINGLELINE);
+
+        if (g_upd_busy) {
+            snprintf(line, sizeof(line), "Установлена %s · проверяю или скачиваю…", PT_VERSION);
+        } else if (g_upd.available) {
+            snprintf(line, sizeof(line), "Установлена %s · доступна %s", PT_VERSION, g_upd.latest);
+        } else if (g_upd.latest[0]) {
+            snprintf(line, sizeof(line), "Установлена %s · последняя на GitHub %s", PT_VERSION,
+                     g_upd.latest);
+        } else {
+            snprintf(line, sizeof(line), "Установлена %s · публичные релизы GitHub", PT_VERSION);
+        }
+        utf8_to_wide(line, w, 1024);
+        rc.top = rc.bottom + 2;
+        rc.bottom = rc.top + 22;
+        rc.right = row.right - 300;
+        draw_text(dc, w, &rc, g.font_small, C_TEXT_DIM, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        set_upd_install.left = set_upd_install.top = set_upd_install.right = set_upd_install.bottom = 0;
+        set_upd_check.right = row.right - 20;
+        set_upd_check.left = set_upd_check.right - 140;
+        set_upd_check.top = row.top + 20;
+        set_upd_check.bottom = row.bottom - 20;
+        round_rect(dc, &set_upd_check, 8, C_PANEL_HI, C_LINE);
+        draw_text(dc, L"Проверить", &set_upd_check, g.font_small, C_TEXT,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (g_upd.available) {
+            set_upd_install.right = set_upd_check.left - 10;
+            set_upd_install.left = set_upd_install.right - 140;
+            set_upd_install.top = set_upd_check.top;
+            set_upd_install.bottom = set_upd_check.bottom;
+            round_rect(dc, &set_upd_install, 8, C_ACCENT_DIM, C_ACCENT);
+            draw_text(dc, L"Установить", &set_upd_install, g.font_small, C_TEXT,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
         y = row.bottom + 24;
     }
 
@@ -1775,7 +2093,7 @@ static void write_ui_report(const char *path) {
     if (!path || !path[0]) {
         return;
     }
-    f = fopen(path, "wb");
+    f = pt_fopen(path, "wb");
     if (!f) {
         return;
     }
@@ -1798,6 +2116,12 @@ static void write_ui_report(const char *path) {
                 (long)lib_row_rects[m].top, (long)lib_row_rects[m].right,
                 (long)lib_row_rects[m].bottom);
     }
+    fprintf(f, "settings.save=%ld,%ld,%ld,%ld\n", (long)set_sync_save.left, (long)set_sync_save.top,
+            (long)set_sync_save.right, (long)set_sync_save.bottom);
+    fprintf(f, "settings.check=%ld,%ld,%ld,%ld\n", (long)set_sync.left, (long)set_sync.top,
+            (long)set_sync.right, (long)set_sync.bottom);
+    fprintf(f, "settings.update=%ld,%ld,%ld,%ld\n", (long)set_upd_check.left, (long)set_upd_check.top,
+            (long)set_upd_check.right, (long)set_upd_check.bottom);
     fprintf(f, "view=%d\nmode=%d\nbooks=%d\nrows=%d\n", g.view, g_lib_mode, g_lib_order_count,
             lib_row_count);
     fclose(f);
@@ -1842,6 +2166,69 @@ static void check_sync(void) {
 
 /* Возврат на главный: обновляем «последнюю открытую» и принудительно
  * перерисовываем — иначе остаётся заглушка до F5/рескана. */
+static void sync_edits_visible(int show) {
+    int cmd = show ? SW_SHOW : SW_HIDE;
+    if (g_edit_url) {
+        ShowWindow(g_edit_url, cmd);
+    }
+    if (g_edit_user) {
+        ShowWindow(g_edit_user, cmd);
+    }
+    if (g_edit_token) {
+        ShowWindow(g_edit_token, cmd);
+    }
+}
+
+static void sync_edits_fill(void) {
+    wchar_t w[256];
+    if (!g_edit_url) {
+        return;
+    }
+    utf8_to_wide(g.settings.sync_url, w, 256);
+    SetWindowTextW(g_edit_url, w);
+    utf8_to_wide(g.settings.sync_user, w, 256);
+    SetWindowTextW(g_edit_user, w);
+    utf8_to_wide(g.settings.sync_token, w, 256);
+    SetWindowTextW(g_edit_token, w);
+    g_sync_edits_ready = 1;
+}
+
+static void sync_edits_read(void) {
+    wchar_t w[256];
+    if (!g_edit_url) {
+        return;
+    }
+    w[0] = 0;
+    GetWindowTextW(g_edit_url, w, 256);
+    wide_to_utf8(w, g.settings.sync_url, (int)sizeof(g.settings.sync_url));
+    w[0] = 0;
+    GetWindowTextW(g_edit_user, w, 256);
+    wide_to_utf8(w, g.settings.sync_user, (int)sizeof(g.settings.sync_user));
+    w[0] = 0;
+    GetWindowTextW(g_edit_token, w, 256);
+    wide_to_utf8(w, g.settings.sync_token, (int)sizeof(g.settings.sync_token));
+}
+
+static void sync_edits_create(HWND hwnd) {
+    DWORD style = WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL;
+    if (g_edit_url) {
+        return;
+    }
+    if (!g_edit_brush) {
+        g_edit_brush = CreateSolidBrush(C_PANEL_HI);
+    }
+    g_edit_url = CreateWindowExW(0, L"EDIT", L"", style, 0, 0, 100, 24, hwnd, (HMENU)101,
+                                 GetModuleHandleW(NULL), NULL);
+    g_edit_user = CreateWindowExW(0, L"EDIT", L"", style, 0, 0, 100, 24, hwnd, (HMENU)102,
+                                  GetModuleHandleW(NULL), NULL);
+    g_edit_token = CreateWindowExW(0, L"EDIT", L"", style | ES_PASSWORD, 0, 0, 100, 24, hwnd,
+                                   (HMENU)103, GetModuleHandleW(NULL), NULL);
+    SendMessageW(g_edit_url, WM_SETFONT, (WPARAM)g.font_small, TRUE);
+    SendMessageW(g_edit_user, WM_SETFONT, (WPARAM)g.font_small, TRUE);
+    SendMessageW(g_edit_token, WM_SETFONT, (WPARAM)g.font_small, TRUE);
+    sync_edits_visible(0);
+}
+
 static void go_home(void) {
     if (g.view == PT_VIEW_READ) {
         push_progress();
@@ -1849,6 +2236,7 @@ static void go_home(void) {
     if (g.view == PT_VIEW_LIBRARY) {
         lib_filter_clear();
     }
+    sync_edits_visible(0);
     g.last_book = find_by_docid(g.settings.last_book);
     if (g.last_book < 0 && g.cur_book >= 0 && g.cur_book < g.lib.book_count) {
         g.last_book = g.cur_book;
@@ -1861,6 +2249,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     switch (msg) {
     case WM_CREATE:
         return 0;
+    case WM_CTLCOLOREDIT: {
+        HDC edc = (HDC)wParam;
+        SetTextColor(edc, C_TEXT);
+        SetBkColor(edc, C_PANEL_HI);
+        return (LRESULT)(g_edit_brush ? g_edit_brush : GetStockObject(BLACK_BRUSH));
+    }
     case WM_ERASEBKGND:
         return 1; /* painted in WM_PAINT from a back buffer */
     case WM_SIZE:
@@ -1873,6 +2267,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
     case WM_PAINT:
+        if (g.view == PT_VIEW_SETTINGS) {
+            if (!g_sync_edits_ready) {
+                sync_edits_fill();
+            }
+            sync_edits_visible(1);
+        } else {
+            sync_edits_visible(0);
+        }
         paint(hwnd);
         return 0;
     case WM_LBUTTONDOWN: {
@@ -1889,6 +2291,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 header.bottom = 80;
             }
             if (point_in(btn_settings, x, y)) {
+                g_sync_edits_ready = 0;
                 g.view = PT_VIEW_SETTINGS;
                 InvalidateRect(hwnd, NULL, TRUE);
                 return 0;
@@ -1904,6 +2307,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 rescan();
                 toast("Библиотека обновлена");
                 InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            if (g_upd.available && point_in(btn_app_update, x, y)) {
+                offer_update_install();
                 return 0;
             }
             if (point_in(header, x, y)) {
@@ -1942,6 +2349,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             if (point_in(btn_next, x, y)) {
                 turn_page(+1);
+                return 0;
+            }
+            if (point_in(btn_done, x, y)) {
+                mark_finished();
                 return 0;
             }
             /* tap left/right half of the page turns */
@@ -1991,9 +2402,28 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
+            if (point_in(set_sync_save, x, y)) {
+                sync_edits_read();
+                save_settings();
+                rescan();
+                toast("Настройки синхронизации сохранены");
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
             if (point_in(set_sync, x, y)) {
+                sync_edits_read();
                 check_sync();
                 InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            if (point_in(set_upd_check, x, y)) {
+                start_update_check(0);
+                toast("Проверяю обновления…");
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            if (g_upd.available && point_in(set_upd_install, x, y)) {
+                offer_update_install();
                 return 0;
             }
             if (point_in(set_back, x, y)) {
@@ -2135,6 +2565,48 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             InvalidateRect(hwnd, NULL, FALSE);
         }
         return 0;
+    case WM_PT_UPD_CHECK: {
+        PtUpdateInfo *info = (PtUpdateInfo *)lParam;
+        int quiet = (int)wParam;
+        g_upd_busy = 0;
+        if (info) {
+            g_upd = *info;
+            free(info);
+        }
+        if (quiet) {
+            if (g_upd.available && strcmp(g_upd_seen, g_upd.latest) != 0) {
+                char msg[128];
+                strncpy(g_upd_seen, g_upd.latest, sizeof(g_upd_seen) - 1);
+                snprintf(msg, sizeof(msg), "Доступна версия %s — Настройки → Обновления",
+                         g_upd.latest);
+                toast(msg);
+            }
+        } else if (g_upd.error[0] && !g_upd.latest[0]) {
+            toast(g_upd.error);
+        } else if (g_upd.available) {
+            offer_update_install();
+        } else {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "Обновлений нет — установлена %s", PT_VERSION);
+            toast(msg);
+        }
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
+    case WM_PT_UPD_INSTALL: {
+        g_upd_busy = 0;
+        if (wParam) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        {
+            char *err = (char *)lParam;
+            toast(err && err[0] ? err : "не удалось установить обновление");
+            free(err);
+        }
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
     case WM_DESTROY:
         if (g.view == PT_VIEW_READ) {
             push_progress();
@@ -2142,6 +2614,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         save_settings();
         close_book();
         cover_cache_clear();
+        if (g_edit_brush) {
+            DeleteObject(g_edit_brush);
+            g_edit_brush = NULL;
+        }
         PostQuitMessage(0);
         return 0;
     default:
@@ -2151,10 +2627,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 }
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show) {
-    WNDCLASSW wc;
     HWND hwnd;
     MSG msg;
     (void)prev;
+
+    {
+        int apply_code = 0;
+        if (pt_update_apply_if_requested(&apply_code)) {
+            return apply_code;
+        }
+    }
 
     /* Иначе на масштабе 125%/150% координаты клика разъезжаются с кнопками. */
     SetProcessDPIAware();
@@ -2209,6 +2691,51 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show) {
         const wchar_t *sflag = wcsstr(cmd ? cmd : L"", L"--sync-check");
         const wchar_t *rflag = wcsstr(cmd ? cmd : L"", L"--scan-report");
         const wchar_t *uflag = wcsstr(cmd ? cmd : L"", L"--ui-report");
+        const wchar_t *cflag = wcsstr(cmd ? cmd : L"", L"--update-check");
+        if (cflag) {
+            const wchar_t *p = cflag + 14;
+            wchar_t wpath[MAX_PATH] = L"";
+            char report[MAX_PATH] = "";
+            PtUpdateInfo info;
+            FILE *rf;
+            while (*p == L' ' || *p == L'\t') {
+                ++p;
+            }
+            if (*p == L'=') {
+                ++p;
+            }
+            while (*p == L' ' || *p == L'\t') {
+                ++p;
+            }
+            if (*p == L'"') {
+                ++p;
+                wcsncpy(wpath, p, MAX_PATH - 1);
+                {
+                    wchar_t *q = wcschr(wpath, L'"');
+                    if (q) {
+                        *q = L'\0';
+                    }
+                }
+            } else {
+                size_t k = 0;
+                while (p[k] && p[k] != L' ' && p[k] != L'\t' && k + 1 < MAX_PATH) {
+                    wpath[k] = p[k];
+                    k++;
+                }
+                wpath[k] = L'\0';
+            }
+            wide_to_utf8(wpath, report, MAX_PATH);
+            memset(&info, 0, sizeof(info));
+            (void)pt_update_check(&info);
+            rf = report[0] ? pt_fopen(report, "wb") : NULL;
+            if (rf) {
+                fprintf(rf, "current=%s\nlatest=%s\navailable=%d\nasset=%s\nerror=%s\n",
+                        info.current, info.latest, info.available, info.asset_name, info.error);
+                fclose(rf);
+            }
+            OleUninitialize();
+            return info.error[0] && !info.latest[0] ? 2 : 0;
+        }
         if (uflag) {
             /* режим с отчётом о геометрии: приложение остаётся обычным, но
              * после каждой отрисовки пишет координаты элементов */
@@ -2276,7 +2803,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show) {
             if (sflag) {
                 extern int pt_sync_health(const PtSettings *);
                 int rc = pt_sync_health(&g.settings);
-                FILE *rf = report[0] ? fopen(report, "wb") : NULL;
+                FILE *rf = report[0] ? pt_fopen(report, "wb") : NULL;
                 if (rf) {
                     fprintf(rf, "url=%s\nresult=%d\n", g.settings.sync_url, rc);
                     fclose(rf);
@@ -2285,7 +2812,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show) {
                 return rc == 0 ? 0 : 2;
             }
             {
-                FILE *rf = report[0] ? fopen(report, "wb") : NULL;
+                FILE *rf = report[0] ? pt_fopen(report, "wb") : NULL;
                 if (rf) {
                     int i;
                     fprintf(rf, "root=%s\ncount=%d\nerror=%d\ndirs=%d\n", g.settings.books_root,
@@ -2366,8 +2893,12 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show) {
     hwnd = CreateWindowExW(0, L"PtReaderWin", L"ptreader", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                            CW_USEDEFAULT, CW_USEDEFAULT, 1100, 800, NULL, NULL, hi, NULL);
     g.hwnd = hwnd;
+    sync_edits_create(hwnd);
     ShowWindow(hwnd, show);
     UpdateWindow(hwnd);
+    if (!g.ui_report[0]) {
+        start_update_check(1);
+    }
 
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);

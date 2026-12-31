@@ -1,5 +1,7 @@
 #include "pt_settings.h"
 
+#include "pt_fs.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,7 +57,7 @@ int pt_settings_load(PtSettings *s, const char *path) {
         return -1;
     }
     pt_settings_defaults(s);
-    f = fopen(path, "rb");
+    f = pt_fopen(path, "rb");
     if (!f) {
         return -1;
     }
@@ -110,6 +112,8 @@ int pt_settings_load(PtSettings *s, const char *path) {
             s->sync_timeout_ms = atoi(eq);
         } else if (strcmp(key, "last_book") == 0) {
             set_str(s->last_book, sizeof(s->last_book), eq);
+        } else if (strcmp(key, "last_book_at") == 0) {
+            s->last_book_at = atoll(eq);
         }
     }
     fclose(f);
@@ -136,7 +140,7 @@ int pt_settings_save(const PtSettings *s, const char *path) {
     if (!s || !path) {
         return -1;
     }
-    f = fopen(path, "wb");
+    f = pt_fopen(path, "wb");
     if (!f) {
         return -1;
     }
@@ -152,6 +156,7 @@ int pt_settings_save(const PtSettings *s, const char *path) {
     fprintf(f, "sync_allow_plain_http=%d\n", s->sync_allow_plain_http);
     fprintf(f, "sync_timeout_ms=%d\n", s->sync_timeout_ms);
     fprintf(f, "last_book=%s\n", s->last_book);
+    fprintf(f, "last_book_at=%lld\n", (long long)s->last_book_at);
     fclose(f);
     return 0;
 }

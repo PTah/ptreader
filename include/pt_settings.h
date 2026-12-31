@@ -21,6 +21,7 @@ typedef struct PtSettings {
     char sync_token[PT_SET_STR_MAX];
     char device_name[PT_SET_STR_MAX];
     char last_book[PT_PROGRESS_ID_MAX]; /* document_id последней открытой книги */
+    long long last_book_at;            /* unix time of last open / remote last book */
     int font_size;       /* points / logical */
     int brightness_step; /* frontlight delta per swipe, 1..100 */
     int long_press_pages; /* pages per long press of a hardware key */

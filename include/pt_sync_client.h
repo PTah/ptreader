@@ -19,6 +19,24 @@ int pt_sync_health(const PtSettings *s);
 int pt_sync_push(const PtSettings *s, const PtProgress *prog);
 int pt_sync_pull(const PtSettings *s, const char *document_id, PtProgress *out);
 
+/* Download missing server books into books_root and upload local books that
+ * the server does not have yet. Returns 0 ok, 1 not configured, -1 error. */
+int pt_sync_library(const PtSettings *s, const char *books_root);
+
+#define PT_SYNC_BOOKS_MAX 4096
+
+typedef struct PtRemoteBook {
+    char document_id[80];
+    char filename[260];
+    double percentage;
+    long long opened_at;
+    long long updated_at;
+    int finished;
+} PtRemoteBook;
+
+/* GET /v1/books into out[0..*count). Returns 0 ok, 1 not configured, -1 error. */
+int pt_sync_books(const PtSettings *s, PtRemoteBook *out, int cap, int *count);
+
 #ifdef __cplusplus
 }
 #endif

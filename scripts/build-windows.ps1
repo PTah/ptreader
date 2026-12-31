@@ -42,12 +42,17 @@ $core = @(
     'src\sync\pt_docid.c',
     'src\sync\pt_http.c',
     'src\sync\pt_sync_client.c',
+    'src\fs\pt_fs.c',
     'src\formats\pt_fb2_meta.c',
     'src\formats\pt_fb2_text.c',
     'src\formats\pt_cover.c',
+    'src\formats\pt_codec.c',
+    'src\formats\pt_zip.c',
+    'src\formats\pt_book.c',
     'src\reader\pt_layout.c',
     'src\library\pt_library.c',
-    'src\config\pt_settings.c'
+    'src\config\pt_settings.c',
+    'src\update\pt_update.c'
 ) | ForEach-Object { Join-Path $Root $_ }
 
 $inc = Join-Path $Root 'include'
@@ -121,12 +126,12 @@ function Test-PortablePe {
     }
 }
 
-$hostOut = Build-One -OutName 'ptreader-host.exe' -ExtraSrc @(Join-Path $Root 'src\main.c') -Libs @('ws2_32.lib', 'winhttp.lib')
+$hostOut = Build-One -OutName 'ptreader-host.exe' -ExtraSrc @(Join-Path $Root 'src\main.c') -Libs @('ws2_32.lib', 'winhttp.lib', 'shell32.lib')
 
 & $hostOut
 if ($LASTEXITCODE -ne 0) { throw 'host smoke failed' }
 
-$pbOut = Build-One -OutName 'ptreader-pb-host.exe' -ExtraSrc @(Join-Path $Root 'apps\pocketbook\ptreader_pb.c') -Libs @('ws2_32.lib', 'winhttp.lib')
+$pbOut = Build-One -OutName 'ptreader-pb-host.exe' -ExtraSrc @(Join-Path $Root 'apps\pocketbook\ptreader_pb.c') -Libs @('ws2_32.lib', 'winhttp.lib', 'shell32.lib')
 & $pbOut
 if ($LASTEXITCODE -ne 0) { throw 'pb host stub failed' }
 
@@ -151,12 +156,23 @@ if (-not $SkipDist -and $winOut) {
     }
     Set-Content -Path (Join-Path $dist 'README.txt') -Encoding UTF8 -Value @(
         'ptreader for Windows (portable)'
-        '1. Put FB2 files into Books\'
+        '1. Put FB2, .fb2.zip and EPUB files into Books\'
         '2. Optional: copy ptreader.conf.example to ptreader.conf'
-        '3. Run ptreader-win.exe'
+        '3. Run ptreader-win.exe; sync login and token are in Settings'
+        '4. The app checks GitHub releases and can update itself from Settings'
         'No extra runtimes required (static CRT). Uses only OS DLLs (user32/gdi32/ws2_32/...).'
     )
+    $ver = (Get-Content -LiteralPath (Join-Path $Root 'VERSION') -Raw).Trim()
+    $zip = Join-Path $Root "dist\ptreader-win-$ver.zip"
+    $sha = Join-Path $Root "dist\ptreader-win-$ver.zip.sha256"
+    if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+    Compress-Archive -Path (Join-Path $dist '*') -DestinationPath $zip -Force
+    $hash = (Get-FileHash -LiteralPath (Join-Path $dist 'ptreader-win.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::WriteAllText($sha, "$hash  ptreader-win.exe`n", $utf8)
     Write-Host "DIST OK: $dist" -ForegroundColor Green
+    Write-Host "ZIP  OK: $zip" -ForegroundColor Green
+    Write-Host "SHA  OK: $sha" -ForegroundColor Green
 }
 
 Write-Host 'BUILD OK' -ForegroundColor Green

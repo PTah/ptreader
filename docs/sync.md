@@ -15,8 +15,8 @@
 
 ## Деплой (целевой)
 
-Сервис крутится на **netlynx-home** (10.0.0.1:8787), снаружи —
-`https://ptsync.jdoe.ru` через HAProxy на haproxy-home.
+Сервис крутится на отдельной VM **ptsync** (10.0.0.1:8787), снаружи и из
+LAN — `https://ptsync.jdoe.ru` через HAProxy на haproxy-home.
 Полная инструкция: [deploy-ptsync.md](deploy-ptsync.md).
 
 Регистрация одного домашнего пользователя (или семейных учёток). Пароль — только hash на сервере.
@@ -40,9 +40,18 @@
 | GET | `/v1/health` | liveness, без авторизации |
 | POST | `/v1/users/register` | создать учётку |
 | POST | `/v1/auth/login` | получить token |
-| POST | `/v1/sync/progress` | загрузить прогресс (так шлёт клиент ptreader) |
+| POST | `/v1/sync/progress` | загрузить прогресс; `finished: true` или `percentage >= 0.99` ставит отметку «прочитанная» |
 | PUT | `/v1/sync/progress` | то же для curl и сторонних клиентов |
-| GET | `/v1/sync/progress/{document_id}` | получить прогресс |
+| GET | `/v1/sync/progress/{document_id}` | получить прогресс и отметку `finished` |
+| GET | `/v1/books` | список общей библиотеки |
+| PUT/POST | `/v1/books` | загрузить книгу |
+| GET | `/v1/books/{document_id}` | скачать книгу |
+| GET | `/v1/books/{document_id}/cover` | обложка FB2 |
+| POST | `/v1/books/{document_id}/favorite` | избранное |
+| DELETE | `/v1/books/{document_id}` | удалить книгу с сервера |
+| GET | `/v1/opds` | OPDS-каталог |
+
+Веб-читалка открывается на том же адресе, что и API: `https://ptsync.jdoe.ru/`.
 
 Авторизация — заголовки `X-Auth-User` и `X-Auth-Key`.
 

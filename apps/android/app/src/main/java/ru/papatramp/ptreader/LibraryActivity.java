@@ -5,6 +5,8 @@ import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.Gravity;
@@ -21,8 +23,12 @@ import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Библиотека: все книги, по авторам, по сериям, недавние, непрочитанные.
@@ -31,13 +37,13 @@ import java.util.Locale;
  */
 public class LibraryActivity extends Activity {
 
-    private static final int C_BG = 0xFF1E2024;
-    private static final int C_PANEL = 0xFF282B30;
-    private static final int C_PANEL_HI = 0xFF34383E;
-    private static final int C_TEXT = 0xFFE4E6EA;
-    private static final int C_DIM = 0xFF969BA3;
-    private static final int C_ACCENT = 0xFF00CED1;
-    private static final int C_ACCENT_DIM = 0xFF008C91;
+    private static final int C_BG = Theme.BG;
+    private static final int C_PANEL = Theme.PANEL;
+    private static final int C_PANEL_HI = Theme.PANEL_HI;
+    private static final int C_TEXT = Theme.TEXT;
+    private static final int C_DIM = Theme.DIM;
+    private static final int C_ACCENT = Theme.ACCENT;
+    private static final int C_ACCENT_DIM = Theme.ACCENT_DIM;
 
     private static final String[] MODES = {"all", "authors", "series", "recent", "unread"};
     private static final String[] MODE_TITLES = {
@@ -50,15 +56,56 @@ public class LibraryActivity extends Activity {
     private LinearLayout listHolder;
     private LinearLayout tabsRow;
     private EditText searchBox;
+    private TextView titleView;
     private String query = "";
+    private final Set<String> expandedAuthors = new HashSet<>();
+    private final Set<String> expandedSeries = new HashSet<>();
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Runnable renderTask = new Runnable() {
+        @Override
+        public void run() {
+            renderList();
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = new Prefs(this);
+        Theme.applyLight(this);
         setContentView(build());
+        Library.clearCache();
         books = Library.scan(this, prefs.folder());
+        android.util.Log.i("ptreader", "library books=" + books.size());
+        if (titleView != null) {
+            titleView.setText(books.isEmpty() ? "Библиотека" : "Библиотека · " + books.size());
+        }
         renderList();
+        syncLibraryAsync();
+    }
+
+    private void syncLibraryAsync() {
+        if (!prefs.syncConfigured()) {
+            return;
+        }
+        new Thread(() -> {
+            try {
+                Sync.syncLibrary(this, prefs);
+                runOnUiThread(() -> {
+                    Library.clearCache();
+                    books = Library.scan(this, prefs.folder());
+                    if (titleView != null) {
+                        titleView.setText(books.isEmpty() ? "Библиотека"
+                                : "Библиотека · " + books.size());
+                    }
+                    renderList();
+                });
+            } catch (Exception e) {
+                final String message = e.getMessage() == null ? "синхронизация не удалась" : e.getMessage();
+                runOnUiThread(() -> android.widget.Toast.makeText(
+                        this, message, android.widget.Toast.LENGTH_LONG).show());
+            }
+        }).start();
     }
 
     private View build() {
@@ -74,11 +121,11 @@ public class LibraryActivity extends Activity {
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
 
-        TextView title = new TextView(this);
-        title.setText("Библиотека");
-        title.setTextColor(C_TEXT);
-        title.setTextSize(22);
-        header.addView(title, new LinearLayout.LayoutParams(0,
+        titleView = new TextView(this);
+        titleView.setText("Библиотека");
+        titleView.setTextColor(C_TEXT);
+        titleView.setTextSize(22);
+        header.addView(titleView, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         Button back = new Button(this);
@@ -94,6 +141,7 @@ public class LibraryActivity extends Activity {
         // вкладки видов
         HorizontalScrollView tabScroll = new HorizontalScrollView(this);
         tabScroll.setHorizontalScrollBarEnabled(false);
+        BooxEink.prepareScroll(tabScroll, C_BG);
         tabsRow = new LinearLayout(this);
         tabsRow.setOrientation(LinearLayout.HORIZONTAL);
         tabsRow.setPadding(0, dp(10), 0, dp(6));
@@ -105,6 +153,9 @@ public class LibraryActivity extends Activity {
             tab.setTextSize(12);
             tab.setTextColor(C_TEXT);
             tab.setBackground(rounded(index == mode ? C_ACCENT_DIM : C_PANEL, dp(14)));
+            if (index == mode) {
+                tab.setTextColor(0xFFFFFFFF);
+            }
             tab.setOnClickListener(v -> {
                 mode = index;
                 updateTabs();
@@ -139,7 +190,8 @@ public class LibraryActivity extends Activity {
             @Override
             public void onTextChanged(CharSequence s, int start, int before, int count) {
                 query = s == null ? "" : s.toString().trim();
-                renderList();
+                ui.removeCallbacks(renderTask);
+                ui.postDelayed(renderTask, 180);
             }
 
             @Override
@@ -150,6 +202,8 @@ public class LibraryActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         listHolder = new LinearLayout(this);
         listHolder.setOrientation(LinearLayout.VERTICAL);
+        listHolder.setBackgroundColor(C_BG);
+        BooxEink.prepareScroll(scroll, C_BG);
         scroll.addView(listHolder);
         root.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -162,6 +216,7 @@ public class LibraryActivity extends Activity {
             View v = tabsRow.getChildAt(i);
             if (v instanceof Button) {
                 v.setBackground(rounded(i == mode ? C_ACCENT_DIM : C_PANEL, dp(14)));
+                ((Button) v).setTextColor(i == mode ? 0xFFFFFFFF : C_TEXT);
             }
         }
     }
@@ -176,19 +231,14 @@ public class LibraryActivity extends Activity {
         }
         Collections.sort(ordered, comparatorFor(MODES[mode]));
 
-        String currentGroup = null;
-        for (Library.Book book : ordered) {
-            String group = groupFor(MODES[mode], book);
-            if (group != null && !group.equals(currentGroup)) {
-                TextView header = new TextView(this);
-                header.setText(group);
-                header.setTextColor(C_ACCENT);
-                header.setTextSize(13);
-                header.setPadding(dp(4), dp(14), 0, dp(4));
-                listHolder.addView(header);
-                currentGroup = group;
+        if ("authors".equals(MODES[mode])) {
+            renderAuthors(ordered);
+        } else if ("series".equals(MODES[mode])) {
+            renderSeries(ordered);
+        } else {
+            for (Library.Book book : ordered) {
+                listHolder.addView(buildRow(book));
             }
-            listHolder.addView(buildRow(book));
         }
         if (ordered.isEmpty()) {
             TextView empty = new TextView(this);
@@ -198,6 +248,135 @@ public class LibraryActivity extends Activity {
             empty.setPadding(dp(4), dp(16), 0, 0);
             listHolder.addView(empty);
         }
+        BooxEink.quietRefresh(listHolder);
+    }
+
+    private void renderAuthors(List<Library.Book> ordered) {
+        Map<String, List<Library.Book>> byAuthor = new LinkedHashMap<>();
+        for (Library.Book book : ordered) {
+            String author = authorKey(book);
+            List<Library.Book> list = byAuthor.get(author);
+            if (list == null) {
+                list = new ArrayList<>();
+                byAuthor.put(author, list);
+            }
+            list.add(book);
+        }
+        boolean reveal = !query.isEmpty();
+        for (Map.Entry<String, List<Library.Book>> entry : byAuthor.entrySet()) {
+            String author = entry.getKey();
+            List<Library.Book> authorBooks = entry.getValue();
+            boolean open = reveal || expandedAuthors.contains(author);
+            listHolder.addView(groupHeader(
+                    (open ? "▾  " : "▸  ") + author + "  ·  " + authorBooks.size() + " " + booksWord(authorBooks.size()),
+                    0,
+                    () -> {
+                        if (!expandedAuthors.add(author)) {
+                            expandedAuthors.remove(author);
+                        }
+                        renderList();
+                    }));
+            if (!open) {
+                continue;
+            }
+            Map<String, List<Library.Book>> bySeries = new LinkedHashMap<>();
+            List<Library.Book> loose = new ArrayList<>();
+            for (Library.Book book : authorBooks) {
+                if (book.series == null || book.series.isEmpty()) {
+                    loose.add(book);
+                } else {
+                    List<Library.Book> list = bySeries.get(book.series);
+                    if (list == null) {
+                        list = new ArrayList<>();
+                        bySeries.put(book.series, list);
+                    }
+                    list.add(book);
+                }
+            }
+            for (Map.Entry<String, List<Library.Book>> series : bySeries.entrySet()) {
+                addSeriesBlock(author, series.getKey(), series.getValue(), reveal);
+            }
+            for (Library.Book book : loose) {
+                listHolder.addView(buildRow(book));
+            }
+        }
+    }
+
+    private void renderSeries(List<Library.Book> ordered) {
+        Map<String, List<Library.Book>> bySeries = new LinkedHashMap<>();
+        for (Library.Book book : ordered) {
+            String series = seriesKey(book).equals("\uFFFF") ? "Без серии" : book.series;
+            List<Library.Book> list = bySeries.get(series);
+            if (list == null) {
+                list = new ArrayList<>();
+                bySeries.put(series, list);
+            }
+            list.add(book);
+        }
+        boolean reveal = !query.isEmpty();
+        for (Map.Entry<String, List<Library.Book>> entry : bySeries.entrySet()) {
+            addSeriesBlock("", entry.getKey(), entry.getValue(), reveal);
+        }
+    }
+
+    private void addSeriesBlock(String author, String series, List<Library.Book> seriesBooks, boolean reveal) {
+        String key = author + "\n" + series;
+        boolean open = reveal || expandedSeries.contains(key);
+        Collections.sort(seriesBooks, (a, b) -> {
+            if (a.seriesNum != b.seriesNum) {
+                return Integer.compare(a.seriesNum, b.seriesNum);
+            }
+            return a.title.compareToIgnoreCase(b.title);
+        });
+        listHolder.addView(groupHeader(
+                (open ? "▾  " : "▸  ") + series + "  ·  " + seriesBooks.size() + " " + booksWord(seriesBooks.size()),
+                author.isEmpty() ? 0 : dp(16),
+                () -> {
+                    if (!expandedSeries.add(key)) {
+                        expandedSeries.remove(key);
+                    }
+                    renderList();
+                }));
+        if (!open) {
+            return;
+        }
+        for (Library.Book book : seriesBooks) {
+            listHolder.addView(buildRow(book));
+        }
+    }
+
+    private View groupHeader(String text, int indent, Runnable onTap) {
+        TextView header = new TextView(this);
+        header.setText(text);
+        header.setTextColor(C_TEXT);
+        header.setTextSize(16);
+        header.setBackground(rounded(C_PANEL, dp(10)));
+        header.setPadding(dp(12), dp(12), dp(12), dp(12));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(6);
+        lp.leftMargin = indent;
+        header.setLayoutParams(lp);
+        header.setOnClickListener(v -> onTap.run());
+        return header;
+    }
+
+    private static String booksWord(int n) {
+        int n10 = n % 10;
+        int n100 = n % 100;
+        if (n10 == 1 && n100 != 11) {
+            return "книга";
+        }
+        if (n10 >= 2 && n10 <= 4 && (n100 < 12 || n100 > 14)) {
+            return "книги";
+        }
+        return "книг";
+    }
+
+    @Override
+    protected void onDestroy() {
+        ui.removeCallbacks(renderTask);
+        super.onDestroy();
     }
 
     private static boolean matchesQuery(Library.Book book, String q) {
@@ -309,7 +488,7 @@ public class LibraryActivity extends Activity {
 
         row.setOnClickListener(v -> {
             String docId = Library.docIdFor(this, book);
-            prefs.setLastBook(docId);
+            prefs.rememberLastBook(docId, book.uri.toString());
             Intent intent = new Intent(this, ReaderActivity.class);
             intent.putExtra(ReaderActivity.EXTRA_URI, book.uri.toString());
             intent.putExtra(ReaderActivity.EXTRA_NAME, book.name);

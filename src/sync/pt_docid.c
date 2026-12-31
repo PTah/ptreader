@@ -1,5 +1,7 @@
 #include "pt_docid.h"
 
+#include "pt_fs.h"
+
 #include <stdio.h>
 #include <string.h>
 
@@ -36,7 +38,7 @@ int pt_docid_from_file(const char *path, char *out, size_t outsz) {
     if (!path || !out || outsz < 17) {
         return -1;
     }
-    f = fopen(path, "rb");
+    f = pt_fopen(path, "rb");
     if (!f) {
         return -1;
     }

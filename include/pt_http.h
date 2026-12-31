@@ -27,6 +27,16 @@ int pt_http_request(const PtUrl *base, const char *method, const char *rel_path,
                     const char *auth_user, const char *auth_key, const char *body,
                     int timeout_ms, char *resp, size_t resp_cap, int *out_status);
 
+/* Download response body into dest_path. Returns 0 on transport success. */
+int pt_http_download(const PtUrl *base, const char *rel_path, const char *auth_user,
+                     const char *auth_key, int timeout_ms, const char *dest_path,
+                     int *out_status);
+
+/* PUT file bytes. extra_headers is "Name: value\r\n..." or NULL. */
+int pt_http_upload(const PtUrl *base, const char *rel_path, const char *auth_user,
+                   const char *auth_key, const char *extra_headers, const char *src_path,
+                   int timeout_ms, char *resp, size_t resp_cap, int *out_status);
+
 #ifdef __cplusplus
 }
 #endif

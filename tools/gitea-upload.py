@@ -13,6 +13,7 @@ import json
 import mimetypes
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -31,10 +32,11 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", required=True)
     ap.add_argument("--tag", required=True)
+    ap.add_argument("--conf", type=Path, default=CONF)
     ap.add_argument("files", nargs="+")
     args = ap.parse_args()
 
-    text = CONF.read_text(encoding="utf-8", errors="replace")
+    text = args.conf.read_text(encoding="utf-8", errors="replace")
     api = conf_val(text, "GiteaApiUrl").rstrip("/")
     auth = base64.b64encode(
         f"{conf_val(text, 'GiteaApiUser')}:{conf_val(text, 'GiteaApiPassword')}".encode()

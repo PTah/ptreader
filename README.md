@@ -1,12 +1,14 @@
 # ptreader
 
-Лёгкий ридер электронных книг для **PocketBook** (InkView) и **Windows**, с библиотекой «как у стока», жестами и синхронизацией прогресса в домашней LAN.
+Ридер электронных книг с библиотекой, жестами и синхронизацией прогресса через домашний сервер.
 
 Репозиторий: [github.com/PTah/ptreader](https://github.com/PTah/ptreader)
 
 ## Цель
 
-Быстрый старт, быстрое открытие файлов, привычный главный экран PocketBook, умная группировка авторов, жесты чтения и общий прогресс между ридером / ПК / телефоном.
+Целевые клиенты новой версии: **Android** (ОНИКС БУКС Кон-Тики 5), **Windows**, **Mac** и **веб**. Одна веб-читалка, домашний сервер и тонкие оболочки. Подробности: [docs/TZ.md](docs/TZ.md).
+
+Сейчас в репозитории ещё работают клиенты Windows Win32, PocketBook InkView и Java-Android. Веб-читалка и общая библиотека уже на домашнем `ptsync`.
 
 - ТЗ: [docs/TZ.md](docs/TZ.md)
 - Конфиг: [docs/config.md](docs/config.md)
@@ -28,7 +30,7 @@
 
 ## Статус
 
-`0.8.3` — исправлена кнопка «Настройки» на Windows; поиск и клавиши в библиотеке.
+`0.9.14` — Windows читает FB2, `.fb2.zip` и EPUB, берёт прогресс и последнюю книгу с сервера, логин и токен задаются в Настройках, программа умеет обновить себя с GitHub.
 
 ## Быстрый старт (Windows, portable)
 
@@ -47,7 +49,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run-host-tests.ps1
 ```
 
 Конфиг: скопируйте `ptreader.conf.example` → `ptreader.conf`.  
-`PTREADER_BOOKS` переопределяет корень библиотеки. EXE не требует VC++ Redistributable.
+`PTREADER_BOOKS` переопределяет корень библиотеки. EXE не требует VC++ Redistributable.  
+Книги: FB2, `.fb2.zip`, `.fbz` и EPUB в папке `Books` или в выбранной «Папка…».  
+Синхронизация: **Настройки** — адрес, логин и токен устройства, затем «Сохранить» и «Проверить».  
+Обновление: после запуска программа тихо сверяет версию с [релизами GitHub](https://github.com/PTah/ptreader/releases/latest). Вручную — **Настройки → Обновления**. Подмена `ptreader-win.exe` идёт тем же файлом с `--apply-update`, без PowerShell.
 
 Описание всех параметров конфига и того, что программа переопределяет сама:
 [docs/config.md](docs/config.md).
@@ -83,10 +88,10 @@ HTTPS на устройстве — системный `libcurl` прошивк�
 ```bash
 # локально для разработки
 python sync/server/ptsync_server.py
-# http://0.0.0.0:8787  /v1/health
+# http://0.0.0.0:8787  веб-читалка и /v1/health
 ```
 
-Рабочий сервис: **https://ptsync.jdoe.ru** (netlynx-home + HAProxy).
+Рабочий сервис: **https://ptsync.jdoe.ru** (VM ptsync + HAProxy).
 TLS обязателен: `http://` отвергается, пока явно не включён `sync_allow_plain_http`.
 Токены устройств и учётки: [docs/tokens.md](docs/tokens.md).
 
@@ -103,4 +108,6 @@ tests/            Python + fixtures
 
 ## Целевое устройство
 
-PocketBook InkPad 3 (`PB740` / `U740`), FW 6.x, Allwinner B288.
+ОНИКС БУКС Кон-Тики 5: Android 11, E Ink Carta 1300, 7,8″, 1872×1404, 300 ppi.
+
+Предыдущее устройство: PocketBook InkPad 3 (`PB740` / `U740`).

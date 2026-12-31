@@ -1,6 +1,6 @@
 [Unit]
 Description=ptsync — сервер прогресса чтения ptreader
-Documentation=https://github.com/PTah/ptreader/src/branch/main/docs/deploy-ptsync.md
+Documentation=https://github.com/PTah/ptreader/blob/main/docs/deploy-ptsync.md
 After=network-online.target
 Wants=network-online.target
 

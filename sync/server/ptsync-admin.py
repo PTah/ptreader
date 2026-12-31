@@ -7,6 +7,9 @@
     # создать пользователя
     python3 ptsync-admin.py user-add reader
 
+    # задать новый пароль, если старый забыт
+    python3 ptsync-admin.py user-passwd --user reader
+
     # выдать токен для PocketBook (пароль спросит интерактивно)
     python3 ptsync-admin.py token-add --user reader --device pocketbook
 
@@ -73,6 +76,24 @@ def cmd_user_add(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_user_passwd(args: argparse.Namespace) -> int:
+    conn = open_db(args.db)
+    if not conn.execute("SELECT 1 FROM users WHERE username=?", (args.user,)).fetchone():
+        print(f"нет пользователя {args.user}", file=sys.stderr)
+        return 1
+    password = args.password or getpass.getpass("новый пароль: ")
+    if not password:
+        print("пароль пустой", file=sys.stderr)
+        return 1
+    conn.execute(
+        "UPDATE users SET password_hash=? WHERE username=?",
+        (hash_password(password), args.user),
+    )
+    conn.commit()
+    print(f"пароль пользователя {args.user} обновлён")
+    return 0
+
+
 def cmd_token_add(args: argparse.Namespace) -> int:
     conn = open_db(args.db)
     if not conn.execute("SELECT 1 FROM users WHERE username=?", (args.user,)).fetchone():
@@ -130,6 +151,11 @@ def main() -> int:
     p.add_argument("--user", required=True)
     p.add_argument("--password", default="")
     p.set_defaults(func=cmd_user_add)
+
+    p = sub.add_parser("user-passwd", help="задать новый пароль пользователю")
+    p.add_argument("--user", required=True)
+    p.add_argument("--password", default="")
+    p.set_defaults(func=cmd_user_passwd)
 
     p = sub.add_parser("token-add", help="выдать токен устройству")
     p.add_argument("--user", required=True)

@@ -15,6 +15,7 @@
 #include "pt_pager.h"
 #include "pt_progress.h"
 #include "pt_settings.h"
+#include "pt_update.h"
 
 static const char *fixture_dir(void) {
     const char *env = getenv("PTREADER_FIXTURES");
@@ -532,6 +533,22 @@ static int host_smoke(void) {
         }
         printf("docid ok: %s\n", docid);
     }
+    if (pt_update_compare_versions("0.9.14", "0.9.5") <= 0 ||
+        pt_update_compare_versions("v0.9.14", "0.9.14") != 0 ||
+        pt_update_compare_versions("0.9.14", "0.9.14.0") != 0) {
+        fprintf(stderr, "version compare failed\n");
+        return 1;
+    }
+    {
+        char hash[65];
+        if (pt_update_parse_sha256("SHA256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  ptreader-win.exe",
+                                   hash, sizeof(hash)) != 0 ||
+            strcmp(hash, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") != 0) {
+            fprintf(stderr, "sha256 parse failed\n");
+            return 1;
+        }
+    }
+    printf("update helpers ok: %s\n", pt_update_current_version());
     return 0;
 }
 

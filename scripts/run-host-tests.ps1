@@ -49,12 +49,17 @@ $coreSrcs = @(
     'src\sync\pt_docid.c',
     'src\sync\pt_http.c',
     'src\sync\pt_sync_client.c',
+    'src\fs\pt_fs.c',
     'src\formats\pt_fb2_meta.c',
     'src\formats\pt_fb2_text.c',
     'src\formats\pt_cover.c',
+    'src\formats\pt_codec.c',
+    'src\formats\pt_zip.c',
+    'src\formats\pt_book.c',
     'src\reader\pt_layout.c',
     'src\library\pt_library.c',
-    'src\config\pt_settings.c'
+    'src\config\pt_settings.c',
+    'src\update\pt_update.c'
 )
 
 Write-Host '=== Python unit tests ===' -ForegroundColor Cyan
@@ -68,6 +73,7 @@ python tests/test_home_last.py
 python tests/test_win_buttons.py
 python tests/test_win_settings_bug.py
 python tests/test_android_logic.py
+python tests/test_epub_logic.py
 
 if (-not $SkipC) {
     $cc = Find-CCompiler
@@ -83,11 +89,11 @@ if (-not $SkipC) {
         $srcs = @('src\main.c') + $coreSrcs | ForEach-Object { Join-Path $Root $_ }
         if ($cc.Kind -eq 'msvc') {
             $srcList = ($srcs -join ' ')
-            cmd /c "`"$($cc.Path)`" >nul && cl /nologo /W3 /O2 /utf-8 /DPT_HOST=1 /D_CRT_SECURE_NO_WARNINGS /I`"$inc`" /Fe`"$out`" $srcList /link /nologo ws2_32.lib winhttp.lib"
+            cmd /c "`"$($cc.Path)`" >nul && cl /nologo /W3 /O2 /utf-8 /DPT_HOST=1 /D_CRT_SECURE_NO_WARNINGS /I`"$inc`" /Fe`"$out`" $srcList /link /nologo ws2_32.lib winhttp.lib shell32.lib"
         } elseif ($cc.Kind -eq 'tcc') {
             & $cc.Path -std=c11 -Wall -O2 -DPT_HOST=1 -DPT_SYNC_NOSOCKET "-I$inc" -o $out @srcs
         } else {
-            & $cc.Path -std=c11 -Wall -O2 -DPT_HOST=1 "-I$inc" -o $out @srcs -lws2_32 -lwinhttp
+            & $cc.Path -std=c11 -Wall -O2 -DPT_HOST=1 "-I$inc" -o $out @srcs -lws2_32 -lwinhttp -lshell32
         }
         if ($LASTEXITCODE -ne 0) { throw "C build failed: $LASTEXITCODE" }
         & $out
@@ -99,15 +105,32 @@ if (-not $SkipC) {
             $pbSrcs = @('apps\pocketbook\ptreader_pb.c') + $coreSrcs | ForEach-Object { Join-Path $Root $_ }
             if ($cc.Kind -eq 'msvc') {
                 $srcList = ($pbSrcs -join ' ')
-                cmd /c "`"$($cc.Path)`" >nul && cl /nologo /W3 /O2 /utf-8 /DPT_HOST=1 /D_CRT_SECURE_NO_WARNINGS /I`"$inc`" /Fe`"$pb`" $srcList /link /nologo ws2_32.lib winhttp.lib"
+                cmd /c "`"$($cc.Path)`" >nul && cl /nologo /W3 /O2 /utf-8 /DPT_HOST=1 /D_CRT_SECURE_NO_WARNINGS /I`"$inc`" /Fe`"$pb`" $srcList /link /nologo ws2_32.lib winhttp.lib shell32.lib"
             } elseif ($cc.Kind -eq 'tcc') {
                 & $cc.Path -std=c11 -Wall -O2 -DPT_HOST=1 -DPT_SYNC_NOSOCKET "-I$inc" -o $pb @pbSrcs
             } else {
-                & $cc.Path -std=c11 -Wall -O2 -DPT_HOST=1 "-I$inc" -o $pb @pbSrcs -lws2_32 -lwinhttp
+                & $cc.Path -std=c11 -Wall -O2 -DPT_HOST=1 "-I$inc" -o $pb @pbSrcs -lws2_32 -lwinhttp -lshell32
             }
             if ($LASTEXITCODE -ne 0) { throw "PB host build failed" }
             & $pb
             if ($LASTEXITCODE -ne 0) { throw "PB host stub failed" }
+
+            Write-Host '=== Windows GUI ===' -ForegroundColor Cyan
+            $win = Join-Path $Root 'build\ptreader-win.exe'
+            $winSrcs = @('apps\windows\ptreader_win.c') + $coreSrcs | ForEach-Object { Join-Path $Root $_ }
+            if ($cc.Kind -eq 'msvc') {
+                $srcList = ($winSrcs -join ' ')
+                cmd /c "`"$($cc.Path)`" >nul && cl /nologo /W3 /O2 /utf-8 /MT /DPT_HOST=1 /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE /I`"$inc`" /Fe`"$win`" $srcList /link /nologo /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib ws2_32.lib winhttp.lib shell32.lib ole32.lib oleaut32.lib uuid.lib"
+            } elseif ($cc.Kind -ne 'tcc') {
+                & $cc.Path -std=c11 -Wall -O2 -DPT_HOST=1 -DUNICODE -D_UNICODE "-I$inc" -o $win @winSrcs -mwindows -luser32 -lgdi32 -lcomctl32 -lws2_32 -lwinhttp -lshell32 -lole32 -loleaut32 -luuid
+            }
+            if ($cc.Kind -ne 'tcc') {
+                if ($LASTEXITCODE -ne 0) { throw "Windows GUI build failed" }
+                python tests/test_book_formats.py
+                if ($LASTEXITCODE -ne 0) { throw "book formats test failed" }
+                python tests/test_win_sync_settings.py
+                if ($LASTEXITCODE -ne 0) { throw "windows sync settings test failed" }
+            }
         }
     }
 }
@@ -115,6 +138,7 @@ if (-not $SkipC) {
 if (-not $SkipSync) {
     Write-Host '=== ptsync integration ===' -ForegroundColor Cyan
     python tests/test_ptsync_integration.py
+    python tests/test_ptsync_books.py
 }
 
 Write-Host 'ALL HOST TESTS OK' -ForegroundColor Green

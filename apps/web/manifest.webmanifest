@@ -1,0 +1,9 @@
+{
+  "name": "ptreader",
+  "short_name": "ptreader",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f4f1ea",
+  "theme_color": "#1f6f6a",
+  "lang": "ru"
+}

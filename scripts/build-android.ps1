@@ -65,6 +65,8 @@ if (-not $buildTools) { throw 'нет build-tools' }
 if (-not $platform) { throw 'нет platforms' }
 
 $androidJar = Join-Path $platform.FullName 'android.jar'
+$lightLib = Join-Path $Root 'apps\android\third_party\hiddenapibypass-6.1.jar'
+if (-not (Test-Path -LiteralPath $lightLib)) { throw "нет $lightLib" }
 $aapt2 = Join-Path $buildTools.FullName 'aapt2.exe'
 $d8 = Join-Path $buildTools.FullName 'd8.bat'
 $zipalign = Join-Path $buildTools.FullName 'zipalign.exe'
@@ -136,7 +138,7 @@ if ($sources.Count -eq 0) { throw 'нет исходников .java' }
 $javacArgs = @(
     '--release', '17',
     '-encoding', 'UTF-8',
-    '-classpath', $androidJar,
+    '-classpath', "$androidJar;$lightLib",
     '-d', $classesDir,
     '-nowarn'
 ) + $sources + $genSources
@@ -146,7 +148,7 @@ if ($LASTEXITCODE -ne 0) { throw 'javac failed' }
 # 3. dex
 Write-Host 'd8...' -ForegroundColor Cyan
 $classFiles = @(Get-ChildItem $classesDir -Recurse -File -Filter '*.class' | ForEach-Object { $_.FullName })
-$d8Args = @('--lib', $androidJar, '--min-api', $MinSdk, '--output', $dexDir) + $classFiles
+$d8Args = @('--lib', $androidJar, '--min-api', $MinSdk, '--output', $dexDir) + $classFiles + @($lightLib)
 & $d8 @d8Args
 if ($LASTEXITCODE -ne 0) { throw 'd8 failed' }
 

@@ -30,9 +30,9 @@ int pt_progress_to_json(const PtProgress *p, char *buf, size_t buflen) {
     }
     n = snprintf(buf, buflen,
                  "{\"document_id\":\"%s\",\"percentage\":%.6f,\"progress\":\"%s\","
-                 "\"device\":\"%s\",\"device_id\":\"%s\",\"updated_at\":%lld}",
+                 "\"device\":\"%s\",\"device_id\":\"%s\",\"updated_at\":%lld,\"finished\":%s}",
                  p->document_id, p->percentage, p->progress, p->device, p->device_id,
-                 (long long)p->updated_at);
+                 (long long)p->updated_at, p->finished ? "true" : "false");
     if (n < 0 || (size_t)n >= buflen) {
         return -1;
     }

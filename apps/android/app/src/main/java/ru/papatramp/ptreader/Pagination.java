@@ -1,20 +1,22 @@
 package ru.papatramp.ptreader;
 
-import android.graphics.Paint;
+import android.text.Layout;
+import android.text.StaticLayout;
+import android.text.TextPaint;
 
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Разбивка текста на страницы по реальным размерам экрана.
+ * Разбивка текста на страницы тем же StaticLayout, которым рисует TextView.
  *
- * Строки режутся по словам (как в pt_layout.c на стороне C), страницы — по
- * высоте с учётом межстрочного интервала. Благодаря этому текст не обрезается
- * на границе экрана и не «переезжает» при смене размера шрифта.
+ * Страница — кусок исходного текста между началами строк. Так после смены
+ * шрифта строки не переносятся второй раз и не уезжают за край экрана.
  */
 final class Pagination {
 
     private final List<Integer> pageStarts = new ArrayList<>();
+    private final List<Integer> pageEnds = new ArrayList<>();
     private final List<String> pages = new ArrayList<>();
 
     int count() {
@@ -45,101 +47,56 @@ final class Pagination {
                 break;
             }
         }
+        if (found < pageEnds.size() && offset >= pageEnds.get(found)
+                && found + 1 < pageStarts.size()) {
+            return found + 1;
+        }
         return found;
     }
 
-    static Pagination build(String text, Paint paint, int width, int height) {
+    static Pagination build(String text, TextPaint paint, int width, int height,
+            float spacingAdd, float spacingMult) {
         Pagination result = new Pagination();
-        if (text == null || text.isEmpty() || width <= 0 || height <= 0) {
+        if (text == null || text.isEmpty() || width <= 0 || height <= 0 || paint == null) {
             result.pages.add("");
             result.pageStarts.add(0);
+            result.pageEnds.add(0);
             return result;
         }
 
-        Paint.FontMetrics fm = paint.getFontMetrics();
-        int lineHeight = (int) Math.ceil(fm.descent - fm.ascent + fm.leading);
-        if (lineHeight < 8) {
-            lineHeight = 8;
+        StaticLayout layout = StaticLayout.Builder
+                .obtain(text, 0, text.length(), paint, width)
+                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setLineSpacing(spacingAdd, spacingMult)
+                .setIncludePad(false)
+                .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE)
+                .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
+                .build();
+
+        int lineCount = layout.getLineCount();
+        int line = 0;
+        while (line < lineCount) {
+            int first = line;
+            int top = layout.getLineTop(first);
+            line++;
+            while (line < lineCount
+                    && layout.getLineBottom(line) - top <= height) {
+                line++;
+            }
+            int start = layout.getLineStart(first);
+            int end = layout.getLineEnd(line - 1);
+            if (end < start) {
+                end = start;
+            }
+            result.pageStarts.add(start);
+            result.pageEnds.add(end);
+            result.pages.add(text.substring(start, Math.min(end, text.length())));
         }
-        int linesPerPage = Math.max(1, height / lineHeight);
-
-        int pos = 0;
-        int length = text.length();
-        int pageStart = 0;
-        int linesOnPage = 0;
-        StringBuilder current = new StringBuilder();
-
-        while (pos < length) {
-            int lineStart = skipSpaces(text, pos);
-            if (lineStart >= length) {
-                break;
-            }
-            int lineEnd = lineStart;
-            int lastSpace = -1;
-
-            while (lineEnd < length) {
-                char c = text.charAt(lineEnd);
-                if (c == '\n') {
-                    break;
-                }
-                if (c == ' ') {
-                    lastSpace = lineEnd + 1;
-                }
-                if (paint.measureText(text, lineStart, lineEnd + 1) > width) {
-                    break;
-                }
-                lineEnd++;
-            }
-
-            int sliceEnd;
-            int nextPos;
-            if (lineEnd >= length) {
-                sliceEnd = length;
-                nextPos = length;
-            } else if (text.charAt(lineEnd) == '\n') {
-                sliceEnd = lineEnd;
-                nextPos = lineEnd + 1;
-            } else if (lineEnd == lineStart) {
-                sliceEnd = lineStart + 1;
-                nextPos = lineStart + 1;
-            } else if (lastSpace > lineStart) {
-                sliceEnd = lastSpace - 1;
-                nextPos = skipSpaces(text, lastSpace);
-            } else {
-                sliceEnd = lineEnd;
-                nextPos = lineEnd;
-            }
-
-            String line = text.substring(lineStart, sliceEnd).trim();
-            if (linesOnPage >= linesPerPage) {
-                result.pages.add(current.toString());
-                result.pageStarts.add(pageStart);
-                current = new StringBuilder();
-                linesOnPage = 0;
-                pageStart = lineStart;
-            }
-            if (current.length() > 0) {
-                current.append('\n');
-            }
-            current.append(line);
-            linesOnPage++;
-            pos = nextPos;
+        if (result.pages.isEmpty()) {
+            result.pages.add("");
+            result.pageStarts.add(0);
+            result.pageEnds.add(0);
         }
-
-        result.pages.add(current.toString());
-        result.pageStarts.add(pageStart);
         return result;
-    }
-
-    private static int skipSpaces(String text, int from) {
-        int i = from;
-        while (i < text.length()) {
-            char c = text.charAt(i);
-            if (c != ' ' && c != '\n' && c != '\t') {
-                break;
-            }
-            i++;
-        }
-        return i;
     }
 }

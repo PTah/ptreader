@@ -1,8 +1,8 @@
 # ptsync: развёртывание
 
-Сервис прогресса чтения. Схема: **netlynx-home** (10.0.0.1:8787) держит
-сервис, **haproxy-home** (10.0.0.1) терминирует TLS для
-`https://ptsync.jdoe.ru`.
+Сервис прогресса чтения и домашней библиотеки. Схема: **ptsync**
+(10.0.0.1:8787) держит приложение, **haproxy-home** (10.0.0.1)
+терминирует TLS для `https://ptsync.jdoe.ru`.
 
 Токены и учётки: [tokens.md](tokens.md). Параметры клиента: [config.md](config.md).
 
@@ -10,13 +10,16 @@
 
 | Компонент | Где | Состояние |
 |-----------|-----|-----------|
-| `ptsync.service` | netlynx-home, `/opt/ptsync/ptsync_server.py` | active, `systemctl status ptsync` |
+| `ptsync.service` | VM `ptsync`, `/opt/ptsync/ptsync_server.py` | active, `systemctl status ptsync` |
 | База | `/var/lib/ptsync/ptsync.sqlite3` | владелец `ptsync` |
+| Книги | `/var/lib/ptsync/books` | общая библиотека |
+| Веб | `/opt/ptsync/web` | главная, каталог, карточка, читалка |
 | Настройки службы | `/etc/ptsync/ptsync.env` | `PTSYNC_ALLOW_REGISTER=0` |
 | Пользователь `reader` | база ptsync | создан |
-| Токены устройств | база ptsync | `pocketbook`, `windows`, `phone` |
-| Прокси | haproxy-home, `backend bk_ptsync` | включён, health-check по `/v1/health` |
-| Сертификат | `jdoe.pem` | Let's Encrypt, SAN включает `ptsync.jdoe.ru`, автопродление |
+| Токены устройств | база ptsync | `pocketbook`, `windows`, `phone`, `android` |
+| Прокси | haproxy-home, `backend bk_ptsync` | backend `10.0.0.1:8787` |
+| Сертификат | `jdoe.pem` | Let's Encrypt, SAN включает `ptsync.jdoe.ru` |
+| Статический DHCP | home-router | MAC `BC:24:11:6C:F2:E7` → `10.0.0.1`, имя `ptsync` |
 | LAN DNS | home-router, `dnsmasq` | `ptsync.jdoe.ru → 10.0.0.1` |
 
 Проверка:
@@ -30,13 +33,15 @@ curl -s https://ptsync.jdoe.ru/v1/health
 
 | Хост | Ресурсы | Чем занят | Решение |
 |------|---------|-----------|---------|
-| **netlynx-home** 10.0.0.1 | 4 vCPU, 3.9 GB, 21 GB / | Docker, `NetLynx.service`, nginx | **сервис живёт здесь** |
+| **ptsync** 10.0.0.1 | Ubuntu 24.04, диск 48 GB | только ptsync | **сервис живёт здесь** |
 | haproxy-home 10.0.0.1 | 4 vCPU, 3.9 GB, 15 GB / | TLS-терминатор, ACME, фронты всех домашних хостов | только прокси |
+| netlynx-home 10.0.0.1 | 4 vCPU, 3.9 GB, 21 GB / | Docker, `NetLynx.service`, nginx | ptsync снят |
 | zabbix-home 10.0.0.1 | — | мониторинг | не подходит |
-| home-router 10.0.0.1 | 4 vCPU, 7.8 GB, 98 GB / | dnsmasq, NAT | не подходит |
+| home-router 10.0.0.1 | 4 vCPU, 7.8 GB, 98 GB / | dnsmasq, NAT | DHCP и DNS |
 
 HAProxy отделён от приложения намеренно: сертификаты, ACL и автопродление уже
-живут в одном месте, и переносить их к каждому сервису не нужно.
+живут в одном месте. Имя `ptsync.jdoe.ru` и снаружи, и изнутри LAN
+указывает на HAProxy; сам процесс слушает только LAN `:8787`.
 
 ## Устройство службы
 
@@ -49,6 +54,8 @@ PTSYNC_HOST=0.0.0.0
 PTSYNC_PORT=8787
 PTSYNC_DB=/var/lib/ptsync/ptsync.sqlite3
 PTSYNC_ALLOW_REGISTER=0
+PTSYNC_BOOKS=/var/lib/ptsync/books
+PTSYNC_WEB=/opt/ptsync/web
 ```
 
 `PTSYNC_ALLOW_REGISTER=0` закрывает саморегистрацию: учётки и токены создаются
@@ -117,7 +124,7 @@ iifname "eth0" fib daddr type local tcp dport 3389 dnat to 10.0.0.1:3389
 
 То есть весь внешний HTTP/HTTPS идёт на **haproxy-home**, а тот уже раздаёт по
 именам хостов — включая `ptsync.jdoe.ru`. Отдельного правила под ptsync не
-требуется, и Mikrotik в этой цепочке нет.
+требуется.
 
 Проверено с внешнего сервера:
 
@@ -125,9 +132,6 @@ iifname "eth0" fib daddr type local tcp dport 3389 dnat to 10.0.0.1:3389
 curl -s https://ptsync.jdoe.ru/v1/health
 # {"ok": true, "service": "ptsync"}
 ```
-
-`scripts/check-external.py` в репозитории делает ту же проверку с удалённого
-хоста (`code=200`, `tls=0` — сертификат проходит проверку).
 
 **Важно при диагностике:** изнутри домашней сети запрос на публичный IP дома
 может не работать — hairpin-NAT для этого адреса не настроен. Внутри дома DNS
@@ -139,6 +143,9 @@ curl -s https://ptsync.jdoe.ru/v1/health
 ```bash
 sudo install -o ptsync -g ptsync -m 0644 ptsync_server.py /opt/ptsync/
 sudo install -o ptsync -g ptsync -m 0755 ptsync-admin.py  /opt/ptsync/
+sudo mkdir -p /opt/ptsync/web /var/lib/ptsync/books
+sudo cp -a apps/web/. /opt/ptsync/web/
+sudo chown -R ptsync:ptsync /opt/ptsync/web /var/lib/ptsync/books
 sudo systemctl restart ptsync
 curl -s http://127.0.0.1:8787/v1/health
 ```
@@ -150,14 +157,17 @@ curl -s http://127.0.0.1:8787/v1/health
 | Логи | `journalctl -u ptsync -f` |
 | Перезапуск | `sudo systemctl restart ptsync` |
 | Бэкап базы | `sudo cp /var/lib/ptsync/ptsync.sqlite3 /var/backups/ptsync-$(date +%F).sqlite3` |
+| Новый пользователь | `sudo -u ptsync python3 /opt/ptsync/ptsync-admin.py user-add --user wife` |
 | Список токенов | `sudo -u ptsync python3 /opt/ptsync/ptsync-admin.py token-list --user reader` |
 | Отзыв токена | `sudo -u ptsync python3 /opt/ptsync/ptsync-admin.py token-revoke --user reader --device phone` |
+| Как завести логин, пароль и токены | [tokens.md](tokens.md) |
 
 ## Проверки в репозитории
 
 | Тест | Что проверяет |
 |------|---------------|
 | `tests/test_ptsync_integration.py` | API локально: регистрация, вход, POST прогресса, LWW, отдельные токены |
+| `tests/test_ptsync_books.py` | библиотека, метаданные, избранное, удаление, SPA `/books` |
 | `tests/test_tls_sync.py` | TLS обязателен: самоподписанный сертификат отклоняется, `http://` не принимается без явного разрешения |
 | `tests/test_sync_e2e.py` | реальный HTTPS-сервер: выдача токена, запись и чтение прогресса |
 | `tests/test_settings_paths.py` | `books_root`: относительный, абсолютный, отсутствующий каталог |

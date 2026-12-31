@@ -7,6 +7,9 @@
  */
 #include "pt_cover.h"
 
+#include "pt_book.h"
+#include "pt_fs.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,44 +45,7 @@ static const char *find_ci(const char *hay, size_t n, const char *needle) {
 }
 
 int pt_file_read_all(const char *path, char **buf, size_t *len) {
-    FILE *f;
-    long sz;
-    char *data;
-    size_t got;
-    if (!path || !buf || !len) {
-        return -1;
-    }
-    *buf = NULL;
-    *len = 0;
-    f = fopen(path, "rb");
-    if (!f) {
-        return -1;
-    }
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        return -1;
-    }
-    sz = ftell(f);
-    if (sz <= 0 || sz > 128L * 1024 * 1024) {
-        fclose(f);
-        return -1;
-    }
-    rewind(f);
-    data = (char *)malloc((size_t)sz + 1);
-    if (!data) {
-        fclose(f);
-        return -1;
-    }
-    got = fread(data, 1, (size_t)sz, f);
-    fclose(f);
-    if (got != (size_t)sz) {
-        free(data);
-        return -1;
-    }
-    data[sz] = '\0';
-    *buf = data;
-    *len = (size_t)sz;
-    return 0;
+    return pt_file_read_all_fs(path, buf, len);
 }
 
 static int b64_val(int c) {
@@ -267,13 +233,5 @@ int pt_fb2_cover(const char *xml, size_t len, unsigned char **data, size_t *dlen
 }
 
 int pt_fb2_cover_file(const char *path, unsigned char **data, size_t *dlen) {
-    char *buf = NULL;
-    size_t len = 0;
-    int rc;
-    if (pt_file_read_all(path, &buf, &len) != 0) {
-        return -1;
-    }
-    rc = pt_fb2_cover(buf, len, data, dlen);
-    free(buf);
-    return rc;
+    return pt_book_cover(path, data, dlen);
 }

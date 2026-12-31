@@ -29,23 +29,26 @@ import java.util.List;
  */
 public class MainActivity extends Activity {
 
-    private static final int C_BG = 0xFF1E2024;
-    private static final int C_PANEL = 0xFF282B30;
-    private static final int C_PANEL_HI = 0xFF34383E;
-    private static final int C_TEXT = 0xFFE4E6EA;
-    private static final int C_DIM = 0xFF969BA3;
-    private static final int C_ACCENT = 0xFF00CED1;
+    private static final int C_BG = Theme.BG;
+    private static final int C_PANEL = Theme.PANEL;
+    private static final int C_PANEL_HI = Theme.PANEL_HI;
+    private static final int C_TEXT = Theme.TEXT;
+    private static final int C_DIM = Theme.DIM;
+    private static final int C_ACCENT = Theme.ACCENT;
 
     private Prefs prefs;
     private LinearLayout content;
     private List<Library.Book> books = new ArrayList<>();
     private String folderError;
     private boolean resumedOnce;
+    private boolean syncingLibrary;
+    private boolean skipLibrarySync;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = new Prefs(this);
+        Theme.applyLight(this);
         setContentView(buildRoot());
         rescan();
     }
@@ -92,16 +95,20 @@ public class MainActivity extends Activity {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(C_BG);
 
-        // Без ScrollView: главный экран целиком помещается на телефоне, а
-        // вложенный ScrollView перехватывает касания и кнопки перестают
-        // нажиматься.
+        // Один ScrollView на весь главный экран: крупные обложки не обрезаются.
+        // Вложенный ScrollView раньше перехватывал касания, поэтому он здесь один.
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(C_BG);
         content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(20);
         // Сверху отступ под статус-бар: без него кнопка в шапке оказывалась
         // под системной строкой, и касание туда не доходило.
         content.setPadding(pad, dp(48), pad, dp(24));
-        root.addView(content, new FrameLayout.LayoutParams(
+        scroll.addView(content, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(scroll, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         return root;
@@ -110,19 +117,20 @@ public class MainActivity extends Activity {
     private void rescan() {
         String folder = prefs.folder();
         content.removeAllViews();
-        addHeader();
 
-        if (folder.isEmpty()) {
+        Library.clearCache();
+        books = Library.scan(this, folder);
+        android.util.Log.i("ptreader", "scan books=" + books.size() + " folder=" + folder);
+        if (folder.isEmpty() && books.isEmpty()) {
             folderError = "Папка с книгами не выбрана";
-            books = new ArrayList<>();
+        } else if (books.isEmpty()) {
+            folderError = "В папке нет файлов FB2, FB2.ZIP или EPUB";
         } else {
             folderError = null;
-            books = Library.scan(this, folder);
-            if (books.isEmpty()) {
-                folderError = "В папке нет файлов FB2";
-            }
         }
+        syncLibraryAsync();
 
+        addHeader();
         addLastBookCard();
         addRecentStrip();
 
@@ -155,12 +163,12 @@ public class MainActivity extends Activity {
         titles.setOrientation(LinearLayout.VERTICAL);
         titles.setPadding(0, 0, dp(8), 0);
         TextView title = new TextView(this);
-        title.setText("ptreader");
+        title.setText("Papa Tramp's Reader");
         title.setTextColor(C_TEXT);
-        title.setTextSize(26);
+        title.setTextSize(22);
         titles.addView(title);
         TextView sub = new TextView(this);
-        sub.setText("Чтение без лишнего");
+        sub.setText(appVersion());
         sub.setTextColor(C_ACCENT);
         sub.setTextSize(12);
         titles.addView(sub);
@@ -193,8 +201,14 @@ public class MainActivity extends Activity {
     }
 
     private void addLastBookCard() {
-        Library.Book last = Library.findByDocId(this, books, prefs.lastBook());
-        if (last == null && !books.isEmpty()) {
+        Library.Book last = Library.findByUri(books, prefs.lastBookUri());
+        if (last == null) {
+            last = Library.findByDocId(this, books, prefs.lastBook());
+        }
+        // Если книгу ещё не открывали, показываем самую свежую. Чужую книгу
+        // вместо только что прочитанной больше не подставляем.
+        if (last == null && prefs.lastBookUri().isEmpty() && prefs.lastBook().isEmpty()
+                && !books.isEmpty()) {
             last = books.get(0);
         }
 
@@ -222,8 +236,8 @@ public class MainActivity extends Activity {
 
         ImageView cover = new ImageView(this);
         Bitmap bitmap = Library.cover(book);
-        int cw = dp(96);
-        int chh = dp(140);
+        int cw = dp(prefs.coverWidthDp() + 24);
+        int chh = dp(prefs.coverHeightDp() + 36);
         if (bitmap != null) {
             cover.setImageBitmap(bitmap);
             cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -231,7 +245,24 @@ public class MainActivity extends Activity {
         } else {
             cover.setBackground(rounded(C_PANEL_HI, dp(8)));
         }
-        card.addView(cover, new LinearLayout.LayoutParams(cw, chh));
+        LinearLayout coverCol = new LinearLayout(this);
+        coverCol.setOrientation(LinearLayout.VERTICAL);
+        coverCol.setGravity(Gravity.CENTER_HORIZONTAL);
+        coverCol.addView(cover, new LinearLayout.LayoutParams(cw, chh));
+
+        String docId = prefs.lastBook();
+        if (docId == null || docId.isEmpty() || !docId.startsWith("fnv1a-")) {
+            docId = Library.docIdFor(this, book);
+        }
+        int pct = prefs.progressPct(docId, book.uri == null ? "" : book.uri.toString());
+        TextView coverPct = new TextView(this);
+        coverPct.setText(pct + "%");
+        coverPct.setTextColor(C_ACCENT);
+        coverPct.setTextSize(13);
+        coverPct.setGravity(Gravity.CENTER);
+        coverPct.setPadding(0, dp(6), 0, 0);
+        coverCol.addView(coverPct, new LinearLayout.LayoutParams(cw, ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(coverCol);
 
         LinearLayout info = new LinearLayout(this);
         info.setOrientation(LinearLayout.VERTICAL);
@@ -253,15 +284,14 @@ public class MainActivity extends Activity {
 
         ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         bar.setMax(100);
-        int pages = prefs.lastPage(book.docId);
-        bar.setProgress(Math.min(100, pages));
+        bar.setProgress(pct);
         bar.getProgressDrawable().setColorFilter(C_ACCENT,
                 android.graphics.PorterDuff.Mode.SRC_IN);
         info.addView(bar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(4)));
 
         TextView status = new TextView(this);
-        status.setText("FB2");
+        status.setText(Books.formatLabel(book.name));
         status.setTextColor(C_ACCENT);
         status.setTextSize(12);
         status.setPadding(0, dp(8), 0, 0);
@@ -285,6 +315,7 @@ public class MainActivity extends Activity {
 
         android.widget.HorizontalScrollView strip = new android.widget.HorizontalScrollView(this);
         strip.setHorizontalScrollBarEnabled(false);
+        BooxEink.prepareScroll(strip, C_BG);
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
 
@@ -301,7 +332,9 @@ public class MainActivity extends Activity {
                 mini.setScaleType(ImageView.ScaleType.CENTER_CROP);
             }
             mini.setBackground(rounded(C_PANEL_HI, dp(8)));
-            item.addView(mini, new LinearLayout.LayoutParams(dp(72), dp(104)));
+            int coverW = dp(prefs.coverWidthDp());
+            int coverH = dp(prefs.coverHeightDp());
+            item.addView(mini, new LinearLayout.LayoutParams(coverW, coverH));
 
             TextView caption = new TextView(this);
             caption.setText(book.title);
@@ -309,7 +342,7 @@ public class MainActivity extends Activity {
             caption.setTextSize(11);
             caption.setMaxLines(2);
             caption.setPadding(0, dp(6), 0, 0);
-            item.addView(caption, new LinearLayout.LayoutParams(dp(72), dp(30)));
+            item.addView(caption, new LinearLayout.LayoutParams(coverW, dp(36)));
 
             item.setOnClickListener(v -> openBook(book));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -323,7 +356,7 @@ public class MainActivity extends Activity {
 
     private void openBook(Library.Book book) {
         String docId = Library.docIdFor(this, book);
-        prefs.setLastBook(docId);
+        prefs.rememberLastBook(docId, book.uri.toString());
         Intent intent = new Intent(this, ReaderActivity.class);
         intent.putExtra(ReaderActivity.EXTRA_URI, book.uri.toString());
         intent.putExtra(ReaderActivity.EXTRA_NAME, book.name);
@@ -348,11 +381,43 @@ public class MainActivity extends Activity {
         return b;
     }
 
+    private void syncLibraryAsync() {
+        if (skipLibrarySync || syncingLibrary || prefs == null || !prefs.syncConfigured()) {
+            return;
+        }
+        syncingLibrary = true;
+        new Thread(() -> {
+            try {
+                Sync.syncLibrary(this, prefs);
+            } catch (Exception e) {
+                final String message = e.getMessage() == null ? "синхронизация не удалась" : e.getMessage();
+                runOnUiThread(() -> Toast.makeText(this, message, Toast.LENGTH_LONG).show());
+            }
+            runOnUiThread(() -> {
+                syncingLibrary = false;
+                if (!isFinishing()) {
+                    skipLibrarySync = true;
+                    rescan();
+                    skipLibrarySync = false;
+                }
+            });
+        }).start();
+    }
+
     private GradientDrawable rounded(int color, int radius) {
         GradientDrawable d = new GradientDrawable();
         d.setColor(color);
         d.setCornerRadius(radius);
         return d;
+    }
+
+    private String appVersion() {
+        try {
+            String name = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            return name == null ? "" : name;
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     private int dp(int value) {

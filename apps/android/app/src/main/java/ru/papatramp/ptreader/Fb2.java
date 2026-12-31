@@ -6,7 +6,6 @@ import android.graphics.BitmapFactory;
 import android.util.Base64;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -59,8 +58,8 @@ final class Fb2 {
 
     /** Читает файл по URI и возвращает разобранный текст (с обложкой в Meta). */
     static String load(Context ctx, android.net.Uri uri, Meta metaOut) throws IOException {
-        byte[] data = DocTree.readAll(ctx, uri);
-        String xml = new String(data, StandardCharsets.UTF_8);
+        byte[] data = Fb2Zip.unwrap(DocTree.readAll(ctx, uri));
+        String xml = TextCodec.decodeMarkup(data);
         if (metaOut != null) {
             fillMeta(xml, metaOut);
         }
@@ -70,8 +69,8 @@ final class Fb2 {
     static Meta readMeta(Context ctx, android.net.Uri uri) {
         Meta meta = new Meta();
         try {
-            byte[] data = DocTree.readAll(ctx, uri);
-            fillMeta(new String(data, StandardCharsets.UTF_8), meta);
+            byte[] data = Fb2Zip.unwrap(DocTree.readAll(ctx, uri));
+            fillMeta(TextCodec.decodeMarkup(data), meta);
         } catch (IOException ignored) {
             // останутся пустые поля, интерфейс покажет имя файла
         }

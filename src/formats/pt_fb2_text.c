@@ -1,5 +1,7 @@
 #include "pt_fb2_text.h"
 
+#include "pt_book.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -194,34 +196,5 @@ int pt_fb2_extract_text(const char *xml, size_t len, char **out_text, size_t *ou
 }
 
 int pt_fb2_extract_text_file(const char *path, char **out_text, size_t *out_len) {
-    FILE *f;
-    char *buf;
-    long sz;
-    int rc;
-    f = fopen(path, "rb");
-    if (!f) {
-        return -1;
-    }
-    fseek(f, 0, SEEK_END);
-    sz = ftell(f);
-    rewind(f);
-    if (sz <= 0) {
-        fclose(f);
-        return -1;
-    }
-    buf = (char *)malloc((size_t)sz + 1);
-    if (!buf) {
-        fclose(f);
-        return -1;
-    }
-    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
-        free(buf);
-        fclose(f);
-        return -1;
-    }
-    buf[sz] = '\0';
-    fclose(f);
-    rc = pt_fb2_extract_text(buf, (size_t)sz, out_text, out_len);
-    free(buf);
-    return rc;
+    return pt_book_extract_text(path, out_text, out_len);
 }

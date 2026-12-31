@@ -26,7 +26,7 @@ typedef enum PtLibError {
     PT_LIB_ERR_NO_ROOT = 1,   /* books_root is empty */
     PT_LIB_ERR_NOT_FOUND = 2, /* directory does not exist */
     PT_LIB_ERR_DENIED = 3,    /* exists but cannot be read */
-    PT_LIB_ERR_EMPTY = 4      /* readable, no .fb2 found */
+    PT_LIB_ERR_EMPTY = 4      /* readable, no FB2/EPUB found */
 } PtLibError;
 
 typedef struct PtLibBook {

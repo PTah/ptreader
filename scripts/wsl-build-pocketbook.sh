@@ -57,12 +57,17 @@ SRCS=(
   "$ROOT_WIN/src/sync/pt_docid.c"
   "$ROOT_WIN/src/sync/pt_http.c"
   "$ROOT_WIN/src/sync/pt_sync_client.c"
+  "$ROOT_WIN/src/fs/pt_fs.c"
   "$ROOT_WIN/src/formats/pt_fb2_meta.c"
   "$ROOT_WIN/src/formats/pt_fb2_text.c"
   "$ROOT_WIN/src/formats/pt_cover.c"
+  "$ROOT_WIN/src/formats/pt_codec.c"
+  "$ROOT_WIN/src/formats/pt_zip.c"
+  "$ROOT_WIN/src/formats/pt_book.c"
   "$ROOT_WIN/src/reader/pt_layout.c"
   "$ROOT_WIN/src/library/pt_library.c"
   "$ROOT_WIN/src/config/pt_settings.c"
+  "$ROOT_WIN/src/update/pt_update.c"
 )
 
 "$GCC" -std=c11 -O2 -DHAVE_INKVIEW=1 -DPT_HTTP_CURL=1 \

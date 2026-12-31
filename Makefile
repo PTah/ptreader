@@ -8,11 +8,19 @@ CORE_SRCS := \
 	src/reader/pt_pager.c \
 	src/sync/pt_progress.c \
 	src/sync/pt_docid.c \
+	src/sync/pt_http.c \
 	src/sync/pt_sync_client.c \
+	src/fs/pt_fs.c \
 	src/formats/pt_fb2_meta.c \
 	src/formats/pt_fb2_text.c \
+	src/formats/pt_cover.c \
+	src/formats/pt_codec.c \
+	src/formats/pt_zip.c \
+	src/formats/pt_book.c \
+	src/reader/pt_layout.c \
 	src/library/pt_library.c \
-	src/config/pt_settings.c
+	src/config/pt_settings.c \
+	src/update/pt_update.c
 
 HOST_SRCS := src/main.c $(CORE_SRCS)
 WIN_SRCS := apps/windows/ptreader_win.c $(CORE_SRCS)
@@ -22,8 +30,8 @@ ifeq ($(OS),Windows_NT)
 HOST_OUT := build/ptreader-host.exe
 WIN_OUT := build/ptreader-win.exe
 PB_OUT := build/ptreader-pb-host.exe
-LDLIBS_NET := -lws2_32
-LDLIBS_WIN := -luser32 -lgdi32 -lcomctl32 -lws2_32
+LDLIBS_NET := -lws2_32 -lwinhttp -lshell32
+LDLIBS_WIN := -luser32 -lgdi32 -lcomctl32 -lws2_32 -lwinhttp -lshell32
 else
 HOST_OUT := build/ptreader-host
 WIN_OUT := build/ptreader-win
